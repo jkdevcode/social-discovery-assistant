@@ -1,0 +1,33 @@
+# Dependencies and generated output
+node_modules/
+dist/
+coverage/
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Local persistence and execution data
+data/*
+!data/.gitkeep
+logs/
+*.sqlite
+*.sqlite3
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+*-wal
+*-shm
+*-journal
+
+# Temporary and editor files
+*.tmp
+*.temp
+*.log
+.DS_Store
+Thumbs.db

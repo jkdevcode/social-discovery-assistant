@@ -1,0 +1,253 @@
+import { describe, expect, it } from 'vitest';
+import {
+  ContactInteraction,
+  type StartOutboundRequestInput,
+} from '../../src/domain/entities/contact-interaction.js';
+import { ContactInteractionStatus } from '../../src/domain/enums/contact-interaction-status.js';
+import { ContactInteractionType } from '../../src/domain/enums/contact-interaction-type.js';
+import { ReviewStatus } from '../../src/domain/enums/review-status.js';
+import { DoNotContactBlockedError } from '../../src/domain/errors/do-not-contact-blocked-error.js';
+import { InvalidContactInteractionError } from '../../src/domain/errors/invalid-contact-interaction-error.js';
+import { InvalidContactInteractionTransitionError } from '../../src/domain/errors/invalid-contact-interaction-transition-error.js';
+
+const START_INPUT: StartOutboundRequestInput = {
+  id: 'interaction-01',
+  profileId: 'profile-01',
+  initiatedBy: 'operator-01',
+  reviewStatus: ReviewStatus.Approved,
+  occurredAt: '2026-06-01T12:00:00.000Z',
+};
+
+const SECOND_TIME = '2026-06-02T12:00:00.000Z';
+const THIRD_TIME = '2026-06-03T12:00:00.000Z';
+
+function startPending(overrides: Partial<StartOutboundRequestInput> = {}): ContactInteraction {
+  return ContactInteraction.startOutboundRequest({ ...START_INPUT, ...overrides });
+}
+
+describe('ContactInteraction', () => {
+  it.each([ReviewStatus.PendingReview, ReviewStatus.Approved, ReviewStatus.Rejected])(
+    'starts an independent outbound request while review status is %s',
+    (reviewStatus) => {
+      const interaction = startPending({ reviewStatus });
+
+      expect(interaction.type).toBe(ContactInteractionType.OutboundRequest);
+      expect(interaction.status).toBe(ContactInteractionStatus.RequestPending);
+      expect(interaction.startedAt).toBe('2026-06-01T12:00:00.000Z');
+      expect(interaction.updatedAt).toBe('2026-06-01T12:00:00.000Z');
+      expect(interaction.history).toEqual([
+        {
+          status: ContactInteractionStatus.RequestPending,
+          occurredAt: '2026-06-01T12:00:00.000Z',
+          recordedBy: 'operator-01',
+        },
+      ]);
+    },
+  );
+
+  it('normalizes start fields and timestamps', () => {
+    const interaction = ContactInteraction.startOutboundRequest({
+      id: '  interaction-01  ',
+      profileId: '  profile-01  ',
+      initiatedBy: '  operator-01  ',
+      reviewStatus: ReviewStatus.Approved,
+      occurredAt: '2026-06-01T07:00:00-05:00',
+    });
+
+    expect(interaction.id).toBe('interaction-01');
+    expect(interaction.profileId).toBe('profile-01');
+    expect(interaction.initiatedBy).toBe('operator-01');
+    expect(interaction.startedAt).toBe('2026-06-01T12:00:00.000Z');
+  });
+
+  it('blocks new outbound proposals for DoNotContact', () => {
+    expect(() => startPending({ reviewStatus: ReviewStatus.DoNotContact })).toThrow(
+      DoNotContactBlockedError,
+    );
+  });
+
+  it('records a manual connection directly as ConnectionEstablished, distinct from conversation', () => {
+    const interaction = ContactInteraction.recordManualConnection({
+      id: 'interaction-manual',
+      profileId: 'profile-01',
+      initiatedBy: 'operator-01',
+      occurredAt: '2026-06-01T12:00:00.000Z',
+    });
+
+    expect(interaction.type).toBe(ContactInteractionType.ManualConnection);
+    expect(interaction.status).toBe(ContactInteractionStatus.ConnectionEstablished);
+    expect(interaction.status).not.toBe(ContactInteractionStatus.ConversationStarted);
+    expect(interaction.history).toEqual([
+      {
+        status: ContactInteractionStatus.ConnectionEstablished,
+        occurredAt: '2026-06-01T12:00:00.000Z',
+        recordedBy: 'operator-01',
+      },
+    ]);
+    expect(() => interaction.cancelRequest({ occurredAt: SECOND_TIME })).toThrow(
+      InvalidContactInteractionTransitionError,
+    );
+    expect(() => interaction.establishConnection({ occurredAt: SECOND_TIME })).toThrow(
+      InvalidContactInteractionTransitionError,
+    );
+  });
+
+  it('cancels only a pending request and never reopens or automatically retries it', () => {
+    const pending = startPending();
+    const cancelled = pending.cancelRequest({ occurredAt: SECOND_TIME });
+
+    expect(pending.status).toBe(ContactInteractionStatus.RequestPending);
+    expect(cancelled.status).toBe(ContactInteractionStatus.RequestCancelled);
+    expect(cancelled.updatedAt).toBe(SECOND_TIME);
+    expect(cancelled.history).toEqual([
+      {
+        status: ContactInteractionStatus.RequestPending,
+        occurredAt: '2026-06-01T12:00:00.000Z',
+        recordedBy: 'operator-01',
+      },
+      {
+        status: ContactInteractionStatus.RequestCancelled,
+        occurredAt: SECOND_TIME,
+        recordedBy: 'operator-01',
+      },
+    ]);
+    expect(() => cancelled.cancelRequest({ occurredAt: THIRD_TIME })).toThrow(
+      InvalidContactInteractionTransitionError,
+    );
+    expect(() => cancelled.establishConnection({ occurredAt: THIRD_TIME })).toThrow(
+      InvalidContactInteractionTransitionError,
+    );
+    expect(() => cancelled.startConversation({ occurredAt: THIRD_TIME })).toThrow(
+      InvalidContactInteractionTransitionError,
+    );
+    expect(cancelled.history).toHaveLength(2);
+    expect(cancelled.status).toBe(ContactInteractionStatus.RequestCancelled);
+
+    const explicitNewAttempt = startPending({ id: 'interaction-02' });
+    expect(explicitNewAttempt.id).not.toBe(cancelled.id);
+    expect(explicitNewAttempt.status).toBe(ContactInteractionStatus.RequestPending);
+    expect(cancelled.status).toBe(ContactInteractionStatus.RequestCancelled);
+  });
+
+  it('uses the declared author for a transition when provided', () => {
+    const cancelled = startPending().cancelRequest({
+      occurredAt: '2026-06-02T07:00:00-05:00',
+      recordedBy: '  operator-02  ',
+    });
+
+    expect(cancelled.history[1]).toEqual({
+      status: ContactInteractionStatus.RequestCancelled,
+      occurredAt: SECOND_TIME,
+      recordedBy: 'operator-02',
+    });
+  });
+
+  it('establishes a connection from a pending request and starts a conversation as a separate step', () => {
+    const connected = startPending().establishConnection({ occurredAt: SECOND_TIME });
+    const conversation = connected.startConversation({
+      occurredAt: THIRD_TIME,
+      recordedBy: 'operator-02',
+    });
+
+    expect(connected.status).toBe(ContactInteractionStatus.ConnectionEstablished);
+    expect(connected.history.map((change) => change.status)).toEqual([
+      ContactInteractionStatus.RequestPending,
+      ContactInteractionStatus.ConnectionEstablished,
+    ]);
+    expect(conversation.status).toBe(ContactInteractionStatus.ConversationStarted);
+    expect(conversation.history.map((change) => change.status)).toEqual([
+      ContactInteractionStatus.RequestPending,
+      ContactInteractionStatus.ConnectionEstablished,
+      ContactInteractionStatus.ConversationStarted,
+    ]);
+    expect(conversation.history[1]?.occurredAt).toBe(SECOND_TIME);
+    expect(conversation.history[2]?.occurredAt).toBe(THIRD_TIME);
+    expect(conversation.history[2]?.recordedBy).toBe('operator-02');
+    expect(conversation.updatedAt).toBe(THIRD_TIME);
+    expect(connected.history).toHaveLength(2);
+  });
+
+  it('starts a conversation from a manually recorded connection as a separate event', () => {
+    const connected = ContactInteraction.recordManualConnection({
+      id: 'interaction-manual',
+      profileId: 'profile-01',
+      initiatedBy: 'operator-01',
+      occurredAt: '2026-06-01T12:00:00.000Z',
+    });
+    const conversation = connected.startConversation({ occurredAt: SECOND_TIME });
+
+    expect(conversation.status).toBe(ContactInteractionStatus.ConversationStarted);
+    expect(conversation.history.map((change) => change.status)).toEqual([
+      ContactInteractionStatus.ConnectionEstablished,
+      ContactInteractionStatus.ConversationStarted,
+    ]);
+  });
+
+  it('rejects invalid state transitions', () => {
+    const pending = startPending();
+    const connected = pending.establishConnection({ occurredAt: SECOND_TIME });
+    const conversation = connected.startConversation({ occurredAt: THIRD_TIME });
+
+    expect(() => connected.establishConnection({ occurredAt: THIRD_TIME })).toThrow(
+      InvalidContactInteractionTransitionError,
+    );
+    expect(() => conversation.startConversation({ occurredAt: THIRD_TIME })).toThrow(
+      InvalidContactInteractionTransitionError,
+    );
+    expect(() => conversation.cancelRequest({ occurredAt: THIRD_TIME })).toThrow(
+      InvalidContactInteractionTransitionError,
+    );
+    expect(() => pending.startConversation({ occurredAt: SECOND_TIME })).toThrow(
+      InvalidContactInteractionTransitionError,
+    );
+  });
+
+  it('enforces chronological transition timestamps', () => {
+    const pending = startPending();
+
+    expect(() => pending.cancelRequest({ occurredAt: '2026-05-31T12:00:00.000Z' })).toThrow(
+      InvalidContactInteractionTransitionError,
+    );
+
+    const sameTime = pending.establishConnection({
+      occurredAt: '2026-06-01T12:00:00.000Z',
+    });
+    expect(sameTime.status).toBe(ContactInteractionStatus.ConnectionEstablished);
+  });
+
+  it('rejects malformed start and transition inputs', () => {
+    expect(() => startPending({ id: ' ' })).toThrow(InvalidContactInteractionError);
+    expect(() => startPending({ profileId: ' ' })).toThrow(InvalidContactInteractionError);
+    expect(() => startPending({ initiatedBy: ' ' })).toThrow(InvalidContactInteractionError);
+    expect(() => startPending({ occurredAt: 'not-a-date' })).toThrow(
+      InvalidContactInteractionError,
+    );
+    expect(() => startPending({ reviewStatus: 'bogus' as ReviewStatus })).toThrow(
+      InvalidContactInteractionError,
+    );
+    expect(() =>
+      ContactInteraction.recordManualConnection({
+        id: ' ',
+        profileId: 'profile-01',
+        initiatedBy: 'operator-01',
+        occurredAt: '2026-06-01T12:00:00.000Z',
+      }),
+    ).toThrow(InvalidContactInteractionError);
+    expect(() =>
+      ContactInteraction.recordManualConnection({
+        id: 'interaction-manual',
+        profileId: 'profile-01',
+        initiatedBy: 'operator-01',
+        occurredAt: 'not-a-date',
+      }),
+    ).toThrow(InvalidContactInteractionError);
+
+    const pending = startPending();
+    expect(() => pending.cancelRequest({ occurredAt: 'not-a-date' })).toThrow(
+      InvalidContactInteractionError,
+    );
+    expect(() => pending.cancelRequest({ occurredAt: SECOND_TIME, recordedBy: ' ' })).toThrow(
+      InvalidContactInteractionError,
+    );
+  });
+});
