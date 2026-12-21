@@ -3,18 +3,33 @@ import {
   ContactInteraction,
   type StartOutboundRequestInput,
 } from '../../src/domain/entities/contact-interaction.js';
+import { Profile } from '../../src/domain/entities/profile.js';
 import { ContactInteractionStatus } from '../../src/domain/enums/contact-interaction-status.js';
 import { ContactInteractionType } from '../../src/domain/enums/contact-interaction-type.js';
-import { ReviewStatus } from '../../src/domain/enums/review-status.js';
+import { ReviewStatus, type ReviewDecisionType } from '../../src/domain/enums/review-status.js';
 import { DoNotContactBlockedError } from '../../src/domain/errors/do-not-contact-blocked-error.js';
 import { InvalidContactInteractionError } from '../../src/domain/errors/invalid-contact-interaction-error.js';
 import { InvalidContactInteractionTransitionError } from '../../src/domain/errors/invalid-contact-interaction-transition-error.js';
+import { createIdentity } from '../fixtures/domain-fixtures.js';
+
+function createProfile(
+  id = 'profile-01',
+  reviewStatus: ReviewDecisionType = ReviewStatus.Approved,
+): Profile {
+  return Profile.create({
+    id,
+    identity: createIdentity(id),
+    reviewStatus,
+    firstSeenAt: '2026-01-01T12:00:00.000Z',
+    lastEventAt: '2026-01-02T12:00:00.000Z',
+  });
+}
 
 const START_INPUT: StartOutboundRequestInput = {
   id: 'interaction-01',
   profileId: 'profile-01',
+  profile: createProfile(),
   initiatedBy: 'operator-01',
-  reviewStatus: ReviewStatus.Approved,
   occurredAt: '2026-06-01T12:00:00.000Z',
 };
 
@@ -29,7 +44,7 @@ describe('ContactInteraction', () => {
   it.each([ReviewStatus.PendingReview, ReviewStatus.Approved, ReviewStatus.Rejected])(
     'starts an independent outbound request while review status is %s',
     (reviewStatus) => {
-      const interaction = startPending({ reviewStatus });
+      const interaction = startPending({ profile: createProfile('profile-01', reviewStatus) });
 
       expect(interaction.type).toBe(ContactInteractionType.OutboundRequest);
       expect(interaction.status).toBe(ContactInteractionStatus.RequestPending);
@@ -49,8 +64,8 @@ describe('ContactInteraction', () => {
     const interaction = ContactInteraction.startOutboundRequest({
       id: '  interaction-01  ',
       profileId: '  profile-01  ',
+      profile: createProfile(),
       initiatedBy: '  operator-01  ',
-      reviewStatus: ReviewStatus.Approved,
       occurredAt: '2026-06-01T07:00:00-05:00',
     });
 
@@ -61,9 +76,17 @@ describe('ContactInteraction', () => {
   });
 
   it('blocks new outbound proposals for DoNotContact', () => {
-    expect(() => startPending({ reviewStatus: ReviewStatus.DoNotContact })).toThrow(
-      DoNotContactBlockedError,
-    );
+    expect(() =>
+      startPending({ profile: createProfile('profile-01', ReviewStatus.DoNotContact) }),
+    ).toThrow(DoNotContactBlockedError);
+  });
+
+  it('rejects a Profile that does not match the request profile ID', () => {
+    expect(() =>
+      startPending({
+        profile: createProfile('profile-other'),
+      }),
+    ).toThrow(InvalidContactInteractionError);
   });
 
   it('records a manual connection directly as ConnectionEstablished, distinct from conversation', () => {
@@ -222,7 +245,7 @@ describe('ContactInteraction', () => {
     expect(() => startPending({ occurredAt: 'not-a-date' })).toThrow(
       InvalidContactInteractionError,
     );
-    expect(() => startPending({ reviewStatus: 'bogus' as ReviewStatus })).toThrow(
+    expect(() => startPending({ profile: {} as unknown as Profile })).toThrow(
       InvalidContactInteractionError,
     );
     expect(() =>

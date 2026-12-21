@@ -100,15 +100,31 @@ export class ReviewDecision {
       );
     }
 
-    return new ReviewDecision(
-      id,
-      profileId,
-      input.decision,
-      input.reasonCode,
-      note,
-      decidedBy,
-      decidedAt,
-      provenance,
+    return Object.freeze(
+      new ReviewDecision(
+        id,
+        profileId,
+        input.decision,
+        input.reasonCode,
+        note,
+        decidedBy,
+        decidedAt,
+        provenance,
+      ),
+    );
+  }
+
+  public equals(other: ReviewDecision): boolean {
+    return (
+      other instanceof ReviewDecision &&
+      this.id === other.id &&
+      this.profileId === other.profileId &&
+      this.decision === other.decision &&
+      this.reasonCode === other.reasonCode &&
+      this.note === other.note &&
+      this.decidedBy === other.decidedBy &&
+      this.decidedAt === other.decidedAt &&
+      this.provenance === other.provenance
     );
   }
 

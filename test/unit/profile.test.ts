@@ -201,6 +201,9 @@ describe('Profile', () => {
 
     expect(approvedProfile.reviewStatus).toBe(ReviewStatus.Approved);
     expect(approvedProfile.status).toBe(ProfileStatus.Accepted);
+    expect(approvedProfile.review.history.map((decision) => decision.id)).toEqual([
+      'decision-approve',
+    ]);
     expect(approvedProfile.isDoNotContact).toBe(false);
 
     const doNotContact = approved.record(
@@ -216,7 +219,87 @@ describe('Profile', () => {
     expect(blockedProfile.reviewStatus).toBe(ReviewStatus.DoNotContact);
     expect(blockedProfile.status).toBe(ProfileStatus.DoNotContact);
     expect(blockedProfile.isDoNotContact).toBe(true);
+    expect(blockedProfile.review.history.map((decision) => decision.id)).toEqual([
+      'decision-approve',
+      'decision-dnc',
+    ]);
     expect(approvedProfile.isDoNotContact).toBe(false);
+  });
+
+  it('does not allow a fresh review to replace a DoNotContact profile review', () => {
+    const profile = Profile.create({
+      ...BASE_PROFILE_INPUT,
+      reviewStatus: ReviewStatus.DoNotContact,
+    });
+    const freshReview = ProfileReview.start(profile.id);
+
+    expect(() => profile.applyReview(freshReview)).toThrow(InvalidProfileStateError);
+    expect(profile.reviewStatus).toBe(ReviewStatus.DoNotContact);
+    expect(profile.review.currentStatus).toBe(ReviewStatus.DoNotContact);
+    expect(profile.review.history).toEqual([]);
+  });
+
+  it('allows explicit DoNotContact removal from the profile review and preserves history', () => {
+    const profile = Profile.create(BASE_PROFILE_INPUT);
+    const approved = profile.applyReview(
+      ProfileReview.start(profile.id).record(
+        createDecision({
+          id: 'decision-approve',
+          decision: ReviewStatus.Approved,
+          reasonCode: ReviewReasonCode.Relevant,
+        }),
+      ),
+    );
+    const blocked = approved.applyReview(
+      approved.review.record(
+        createDecision({
+          id: 'decision-dnc',
+          decision: ReviewStatus.DoNotContact,
+          reasonCode: ReviewReasonCode.ContactNotDesired,
+          decidedAt: '2026-06-02T12:00:00.000Z',
+        }),
+      ),
+    );
+    const removal = blocked.review.record(
+      createDecision({
+        id: 'decision-remove-dnc',
+        decision: ReviewStatus.PendingReview,
+        reasonCode: ReviewReasonCode.RemoveDoNotContact,
+        decidedAt: '2026-06-03T12:00:00.000Z',
+      }),
+    );
+    const reopened = blocked.applyReview(removal);
+
+    expect(reopened.reviewStatus).toBe(ReviewStatus.PendingReview);
+    expect(reopened.review.history.map((decision) => decision.id)).toEqual([
+      'decision-approve',
+      'decision-dnc',
+      'decision-remove-dnc',
+    ]);
+    expect(reopened.review.history.at(-1)?.reasonCode).toBe(ReviewReasonCode.RemoveDoNotContact);
+  });
+
+  it('does not allow a restarted review to replace an existing review history', () => {
+    const profile = Profile.create(BASE_PROFILE_INPUT);
+    const approved = profile.applyReview(
+      ProfileReview.start(profile.id).record(
+        createDecision({
+          id: 'decision-approve',
+          decision: ReviewStatus.Approved,
+          reasonCode: ReviewReasonCode.Relevant,
+        }),
+      ),
+    );
+    const replacement = ProfileReview.start(approved.id).record(
+      createDecision({
+        id: 'decision-replacement',
+        decision: ReviewStatus.Rejected,
+        reasonCode: ReviewReasonCode.NotRelevant,
+      }),
+    );
+
+    expect(() => approved.applyReview(replacement)).toThrow(InvalidProfileStateError);
+    expect(approved.review.history.map((decision) => decision.id)).toEqual(['decision-approve']);
   });
 
   it('rejects reviews from another profile or invalid review objects', () => {

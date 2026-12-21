@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { ContactInteraction } from '../../src/domain/entities/contact-interaction.js';
+import { Profile } from '../../src/domain/entities/profile.js';
 import { ProfileAssociation } from '../../src/domain/entities/profile-association.js';
 import {
+  assertValidProfileEvent,
   createContactConnectionEstablishedEvent,
   createContactConversationStartedEvent,
   createContactRequestCancelledEvent,
@@ -52,8 +54,14 @@ function createPendingInteraction(): ContactInteraction {
   return ContactInteraction.startOutboundRequest({
     id: 'interaction-01',
     profileId: 'profile-01',
+    profile: Profile.create({
+      id: 'profile-01',
+      identity: createIdentity('profile-01'),
+      reviewStatus: ReviewStatus.Approved,
+      firstSeenAt: OCCURRED_AT,
+      lastEventAt: OCCURRED_AT,
+    }),
     initiatedBy: 'operator-01',
-    reviewStatus: ReviewStatus.Approved,
     occurredAt: OCCURRED_AT,
   });
 }
@@ -108,6 +116,7 @@ describe('ProfileEvent', () => {
     expect(event.statusAfter).toBe(ProfileStatus.Accepted);
     expect(Object.isFrozen(event)).toBe(true);
     expect(Object.isFrozen(event.payload)).toBe(true);
+    expect(() => assertValidProfileEvent(event)).not.toThrow();
   });
 
   it('creates a typed profile registration event', () => {
@@ -122,9 +131,9 @@ describe('ProfileEvent', () => {
     expect(event.idempotencyKey).toBe('event-01');
     expect(event.occurredAt).toBe(OCCURRED_AT);
     expect(event.payload).toEqual({ profileId: 'profile-01' });
-    expect(event.statusAfter).toBeUndefined();
     expect(Object.isFrozen(event)).toBe(true);
     expect(Object.isFrozen(event.payload)).toBe(true);
+    expect(() => assertValidProfileEvent(event)).not.toThrow();
   });
 
   it('creates a typed alias recorded event from the alias timestamp', () => {
@@ -456,5 +465,72 @@ describe('ProfileEvent', () => {
 
     expect(event.type).toBe('profile.registered');
     expect(ProfileEvent.create).toBe(createLegacyProfileEvent);
+  });
+
+  it('validates factory events by discriminant and rejects malformed typed events', () => {
+    const identity = createIdentity('profile-01');
+    const pending = createPendingInteraction();
+    const cancelled = pending.cancelRequest({ occurredAt: '2026-06-02T12:00:00.000Z' });
+    const connected = pending.establishConnection({ occurredAt: '2026-06-02T12:00:00.000Z' });
+    const conversation = connected.startConversation({
+      occurredAt: '2026-06-03T12:00:00.000Z',
+    });
+    const validEvents = [
+      createProfileEvent(),
+      createProfileRegisteredEvent({
+        identity,
+        idempotencyKey: 'validate-registered',
+        profileId: 'profile-01',
+        occurredAt: OCCURRED_AT,
+      }),
+      createProfileAliasRecordedEvent({
+        identity,
+        idempotencyKey: 'validate-alias',
+        profileId: 'profile-01',
+        alias: createAlias('historical-user', { recordedAt: OCCURRED_AT }),
+      }),
+      createProfileAssociationConfirmedEvent({
+        identity,
+        idempotencyKey: 'validate-association',
+        association: createAssociation(),
+      }),
+      createProfileObservationRecordedEvent({
+        identity,
+        idempotencyKey: 'validate-observation',
+        observation: createAvailableObservation(),
+      }),
+      createReviewDecisionRecordedEvent({
+        identity,
+        idempotencyKey: 'validate-review',
+        decision: createDecision(),
+      }),
+      createContactRequestPendingEvent(createConnectionEventInput(pending)),
+      createContactRequestCancelledEvent(createConnectionEventInput(cancelled)),
+      createContactConnectionEstablishedEvent(createConnectionEventInput(connected)),
+      createContactConversationStartedEvent(createConnectionEventInput(conversation)),
+    ];
+
+    for (const event of validEvents) {
+      expect(() => assertValidProfileEvent(event)).not.toThrow();
+    }
+
+    const typedEvent = createProfileRegisteredEvent({
+      identity,
+      idempotencyKey: 'validate-malformed',
+      profileId: 'profile-01',
+      occurredAt: OCCURRED_AT,
+    });
+    const malformedEvent = {
+      ...typedEvent,
+      statusAfter: ProfileStatus.Accepted,
+    };
+
+    expect(() => assertValidProfileEvent(malformedEvent)).toThrow(InvalidProfileEventError);
+    expect(() =>
+      assertValidProfileEvent({
+        ...typedEvent,
+        payload: { profileId: 'profile-01', unexpected: true },
+      }),
+    ).toThrow(InvalidProfileEventError);
   });
 });

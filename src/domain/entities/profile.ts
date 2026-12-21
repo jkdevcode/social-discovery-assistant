@@ -20,6 +20,7 @@ export interface ProfileStateInput {
   /** Legacy projection status. New domain flows should use reviewStatus instead. */
   readonly status?: ProfileStatus;
   readonly reviewStatus?: ReviewDecisionType;
+  readonly review?: ProfileReview;
   readonly existenceStatus?: ProfileExistenceStatus;
   readonly aliases?: readonly ProfileAlias[];
 }
@@ -61,11 +62,15 @@ export class Profile {
      */
     public readonly status: ProfileStatus,
     public readonly reviewStatus: ReviewDecisionType,
+    public readonly review: ProfileReview,
     public readonly existenceStatus: ProfileExistenceStatus,
     public readonly aliases: readonly ProfileAlias[],
     public readonly firstSeenAt: string,
     public readonly lastEventAt: string,
-  ) {}
+  ) {
+    Object.freeze(this.aliases);
+    Object.freeze(this);
+  }
 
   public static create(input: ProfileStateInput): Profile {
     const id = normalizeRequiredText(input.id, 200);
@@ -111,12 +116,28 @@ export class Profile {
       );
     }
 
-    const resolvedReviewStatus =
+    if (input.review !== undefined && !(input.review instanceof ProfileReview)) {
+      throw new InvalidProfileStateError('Profile review is invalid.');
+    }
+
+    if (input.review !== undefined && input.review.profileId !== id) {
+      throw new InvalidProfileStateError('Profile review belongs to a different profile.');
+    }
+
+    const projectedReviewStatus =
       reviewStatus ??
-      (status === undefined
-        ? ReviewStatus.PendingReview
-        : legacyProfileStatusToReviewStatus(status));
+      (status === undefined ? undefined : legacyProfileStatusToReviewStatus(status));
+    const resolvedReviewStatus =
+      input.review?.currentStatus ?? projectedReviewStatus ?? ReviewStatus.PendingReview;
+
+    if (projectedReviewStatus !== undefined && projectedReviewStatus !== resolvedReviewStatus) {
+      throw new InvalidProfileStateError(
+        'Profile review projection and review history are inconsistent.',
+      );
+    }
+
     const resolvedLegacyStatus = status ?? reviewStatusToLegacyProfileStatus(resolvedReviewStatus);
+    const review = input.review ?? ProfileReview.restoreProjection(id, resolvedReviewStatus);
 
     const existenceStatus = input.existenceStatus ?? ProfileExistenceStatus.Active;
 
@@ -131,6 +152,7 @@ export class Profile {
       input.identity,
       resolvedLegacyStatus,
       resolvedReviewStatus,
+      review,
       existenceStatus,
       aliases,
       firstSeenAt,
@@ -164,6 +186,7 @@ export class Profile {
       this.identity,
       this.status,
       this.reviewStatus,
+      this.review,
       this.existenceStatus,
       [...this.aliases, alias],
       this.firstSeenAt,
@@ -181,6 +204,7 @@ export class Profile {
       this.identity,
       this.status,
       this.reviewStatus,
+      this.review,
       ProfileExistenceStatus.Archived,
       this.aliases,
       this.firstSeenAt,
@@ -193,11 +217,25 @@ export class Profile {
       throw new InvalidProfileStateError('Profile review belongs to a different profile.');
     }
 
+    if (!review.isContinuationOf(this.review)) {
+      throw new InvalidProfileStateError(
+        'Profile review must continue the profile’s current review history.',
+      );
+    }
+
+    if (
+      review.history.length === this.review.history.length &&
+      review.currentStatus === this.reviewStatus
+    ) {
+      return this;
+    }
+
     return new Profile(
       this.id,
       this.identity,
       reviewStatusToLegacyProfileStatus(review.currentStatus),
       review.currentStatus,
+      review,
       this.existenceStatus,
       this.aliases,
       this.firstSeenAt,

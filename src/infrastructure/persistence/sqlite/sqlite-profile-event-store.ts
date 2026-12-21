@@ -3,7 +3,10 @@ import { randomUUID } from 'node:crypto';
 import type { AppendProfileEventResult } from '../../../application/dto/append-profile-event-result.js';
 import { IdempotencyConflictError } from '../../../application/errors/idempotency-conflict-error.js';
 import type { ProfileEventStore } from '../../../application/ports/profile-event-store.js';
-import { ProfileEvent } from '../../../domain/entities/profile-event.js';
+import {
+  assertValidProfileEvent,
+  type ProfileEvent,
+} from '../../../domain/entities/profile-event.js';
 import { Profile } from '../../../domain/entities/profile.js';
 import { DomainError } from '../../../domain/errors/domain-error.js';
 import { isProfileStatus, ProfileStatus } from '../../../domain/enums/profile-status.js';
@@ -42,6 +45,8 @@ export class SqliteProfileEventStore implements ProfileEventStore {
   public constructor(private readonly database: Database.Database) {}
 
   public append(event: ProfileEvent): AppendProfileEventResult {
+    assertValidProfileEvent(event);
+
     try {
       return this.database.transaction(() => this.appendWithinTransaction(event)).immediate();
     } catch (error) {
@@ -72,6 +77,8 @@ export class SqliteProfileEventStore implements ProfileEventStore {
   }
 
   private appendWithinTransaction(event: ProfileEvent): AppendProfileEventResult {
+    const statusAfter = event.type === 'legacy.profile-event' ? (event.statusAfter ?? null) : null;
+
     const existingEvent = this.database
       .prepare<[string], ExistingEventRow>(
         `SELECT
@@ -93,7 +100,7 @@ export class SqliteProfileEventStore implements ProfileEventStore {
       const sameEvent =
         existingEvent.eventType === event.type &&
         existingEvent.occurredAt === event.occurredAt &&
-        existingEvent.statusAfter === (event.statusAfter ?? null) &&
+        existingEvent.statusAfter === statusAfter &&
         existingEvent.platform === event.identity.platform.value &&
         existingEvent.identityKind === event.identity.kind &&
         existingEvent.identifier === event.identity.identifier;
@@ -153,7 +160,7 @@ export class SqliteProfileEventStore implements ProfileEventStore {
         event.idempotencyKey,
         event.type,
         event.occurredAt,
-        event.statusAfter ?? null,
+        statusAfter,
       );
 
     this.database
@@ -163,10 +170,11 @@ export class SqliteProfileEventStore implements ProfileEventStore {
              last_event_at = MAX(last_event_at, @occurredAt),
              current_status = COALESCE(
                (
-                 SELECT event.status_after
-                 FROM profile_events AS event
-                 WHERE event.profile_id = @profileId
-                   AND event.status_after IS NOT NULL
+                  SELECT event.status_after
+                  FROM profile_events AS event
+                  WHERE event.profile_id = @profileId
+                    AND event.event_type = 'legacy.profile-event'
+                    AND event.status_after IS NOT NULL
                  ORDER BY event.occurred_at DESC, event.idempotency_key DESC
                  LIMIT 1
                ),

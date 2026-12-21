@@ -1,5 +1,5 @@
 import { ReviewReasonCode } from '../enums/review-reason-code.js';
-import { ReviewStatus, type ReviewDecisionType } from '../enums/review-status.js';
+import { isReviewStatus, ReviewStatus, type ReviewDecisionType } from '../enums/review-status.js';
 import { InvalidProfileReviewError } from '../errors/invalid-profile-review-error.js';
 import { InvalidReviewTransitionError } from '../errors/invalid-review-transition-error.js';
 import { DoNotContactPolicy } from '../services/do-not-contact-policy.js';
@@ -11,11 +11,20 @@ import { ReviewDecision } from './review-decision.js';
  * The most recent ReviewDecision is the projection; all previous decisions remain in history.
  */
 export class ProfileReview {
+  public readonly profileId: string;
+  public readonly currentStatus: ReviewDecisionType;
+  public readonly history: readonly ReviewDecision[];
+
   private constructor(
-    public readonly profileId: string,
-    public readonly currentStatus: ReviewDecisionType,
-    public readonly history: readonly ReviewDecision[],
-  ) {}
+    profileId: string,
+    currentStatus: ReviewDecisionType,
+    history: readonly ReviewDecision[],
+  ) {
+    this.profileId = profileId;
+    this.currentStatus = currentStatus;
+    this.history = Object.freeze([...history]);
+    Object.freeze(this);
+  }
 
   public static start(profileId: string): ProfileReview {
     const normalizedProfileId = normalizeRequiredText(profileId, 200);
@@ -27,6 +36,25 @@ export class ProfileReview {
     }
 
     return new ProfileReview(normalizedProfileId, ReviewStatus.PendingReview, []);
+  }
+
+  /**
+   * Restores a projection whose historical decisions are not available.
+   * New transitions still have to be recorded through this review instance.
+   */
+  public static restoreProjection(
+    profileId: string,
+    currentStatus: ReviewDecisionType,
+  ): ProfileReview {
+    const normalizedProfileId = normalizeRequiredText(profileId, 200);
+
+    if (normalizedProfileId === undefined || !isReviewStatus(currentStatus)) {
+      throw new InvalidProfileReviewError(
+        'Review projection requires a valid profile ID and review status.',
+      );
+    }
+
+    return new ProfileReview(normalizedProfileId, currentStatus, []);
   }
 
   public static fromHistory(profileId: string, history: readonly ReviewDecision[]): ProfileReview {
@@ -89,5 +117,19 @@ export class ProfileReview {
     }
 
     return new ProfileReview(this.profileId, decision.decision, [...this.history, decision]);
+  }
+
+  public isContinuationOf(previous: ProfileReview): boolean {
+    if (
+      !(previous instanceof ProfileReview) ||
+      previous.profileId !== this.profileId ||
+      this.history.length < previous.history.length ||
+      (this.history.length === previous.history.length &&
+        this.currentStatus !== previous.currentStatus)
+    ) {
+      return false;
+    }
+
+    return previous.history.every((decision, index) => this.history[index]?.equals(decision));
   }
 }

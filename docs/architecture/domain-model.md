@@ -35,11 +35,14 @@ Representa **una cuenta de una plataforma**, nunca a una persona. Su identidad c
 Reglas:
 
 - `Profile.create` acepta el estado legado (`status`) o el nuevo (`reviewStatus`); si se pasan
-  ambos deben ser coherentes. `Contacted` legado se proyecta como `Approved`.
+  ambos deben ser coherentes. `Contacted` legado se proyecta como `Approved`. Puede recibir una
+  `ProfileReview` del mismo perfil para conservar su historial; si solo se dispone de la proyección
+  legada, el historial no se puede reconstruir.
 - `addAlias` es inmutable: devuelve un nuevo `Profile`; rechaza alias de otra plataforma
   (`InvalidProfileStateError`) y duplicados (`DuplicateProfileAliasError`).
-- `applyReview(review)` copia `review.currentStatus` al perfil y rechaza revisiones de otro perfil.
-  No crea ni modifica interacciones de contacto: revisión y contacto son independientes.
+- `applyReview(review)` acepta solo una continuación del historial de revisión retenido por el
+  perfil. Rechaza una revisión reiniciada o de otro perfil; `DoNotContact` solo puede salir mediante
+  una decisión explícita válida registrada en esa continuación. No crea ni modifica interacciones.
 - Ningún método fusiona identidades ni cambia la plataforma del perfil.
 
 ### `ProfileIdentity` y `SocialPlatform`
@@ -171,6 +174,13 @@ Transiciones (`record`):
   permitidos; el orden del historial decide la proyección).
 
 `fromHistory(profileId, history)` reconstruye y valida la secuencia aplicando las mismas reglas.
+`restoreProjection(profileId, status)` representa una proyección legada cuyo historial no está
+disponible; no inventa decisiones. Las nuevas decisiones se registran desde esa instancia. El
+adaptador SQLite actual no persiste el historial, por lo que Application deberá cargar y conservar
+la revisión autoritativa cuando exista un caso de uso de revisión. `Profile.applyReview` protege el
+agregado retenido, pero el estado legado por sí solo no permite verificar una secuencia después de
+descartar y reconstruir el objeto. Hasta que Application cargue el historial completo, una
+proyección escalar no debe usarse como autoridad para reemplazar una revisión existente.
 
 ### Política `DoNotContact` (`src/domain/services/do-not-contact-policy.ts`)
 
@@ -191,10 +201,16 @@ e `history` de cambios `{ status, occurredAt, recordedBy }`.
 
 Estados y transiciones:
 
-- `startOutboundRequest({ reviewStatus, ... })` crea una `OutboundRequest` en
-  `RequestPending`. Valida la política `DoNotContact` y lanza `DoNotContactBlockedError` si está
-  activo. Otros estados de revisión no bloquean la propuesta (revisión y contacto son
-  independientes; `DoNotContact` es el veto explícito).
+- `startOutboundRequest({ profile, profileId, ... })` crea una `OutboundRequest` en
+  `RequestPending`. Exige que `profileId` corresponda al `Profile` recibido y consulta su
+  `reviewStatus`, no un enum libre del caller. `DoNotContact` lanza `DoNotContactBlockedError`;
+  otros estados no bloquean la propuesta.
+- `Profile` es un snapshot de dominio, no una lectura transaccional. Esta validación evita
+  desacoplar estado e identidad dentro de la llamada, pero no detecta por sí sola un `Profile`
+  obsoleto. El contrato mínimo pendiente de Application es una operación que, en una misma unidad
+  transaccional SQLite, cargue la revisión actual por `profileId`, cree la interacción usando ese
+  `Profile` y persista la interacción; si falla cualquier paso, no debe quedar registrada. No
+  existe actualmente ese caso de uso ni un puerto que garantice dicha atomicidad.
 - `recordManualConnection(...)` crea una `ManualConnection` directamente en
   `ConnectionEstablished`; representa una conexión ya existente y no es una propuesta saliente.
 - `cancelRequest`: solo desde `RequestPending` hacia `RequestCancelled` (terminal). Una
@@ -211,9 +227,11 @@ Estados y transiciones:
 ## Eventos de dominio tipados
 
 `ProfileEvent` (`src/domain/entities/profile-event.ts`) es una unión discriminada por `type` con
-sobre común `{ identity, idempotencyKey, occurredAt, statusAfter? }`. `identity` es la identidad
-de la cuenta; `idempotencyKey` (1–200) y `occurredAt` se validan y normalizan; los eventos se
-congelan (`Object.freeze`). Los eventos tipados no usan `statusAfter`.
+sobre común `{ identity, idempotencyKey, occurredAt }`. Solo la variante `legacy.profile-event`
+extiende el sobre con `statusAfter?`. `assertValidProfileEvent` valida en runtime la forma del
+evento, el payload de su variante y rechaza `statusAfter` en eventos tipados. El adaptador SQLite
+invoca esa validación antes de abrir la transacción; su proyección heredada considera únicamente
+eventos legados.
 
 | `type`                           | Fábrica                                   | `payload`                                                                      | Timestamp tomado de |
 | -------------------------------- | ----------------------------------------- | ------------------------------------------------------------------------------ | ------------------- |
@@ -251,7 +269,8 @@ El adaptador SQLite existente y su contrato de Application siguen sin cambios. P
   adaptador SQLite guarda `event_type = 'legacy.profile-event'` y `status_after` para estos
   eventos; las pruebas de integración/contrato existentes lo usan como puente.
 - Los eventos tipados nuevos no llevan `statusAfter`; el adaptador SQLite actual no persiste su
-  `payload` ni actualiza proyecciones a partir de ellos. Es una limitación conocida de Fase A.
+  `payload` (limitación de persistencia pendiente de la Entrega 2). La validación runtime evita
+  que una instancia tipada mal formada modifique la proyección legada.
 
 ## Errores de dominio
 

@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
+import {
+  createProfileRegisteredEvent,
+  type ProfileEvent,
+} from '../../src/domain/entities/profile-event.js';
 import { ProfileStatus } from '../../src/domain/enums/profile-status.js';
+import { InvalidProfileEventError } from '../../src/domain/errors/invalid-profile-event-error.js';
 import { PersistenceError } from '../../src/infrastructure/errors/persistence-error.js';
 import { openSqliteDatabase } from '../../src/infrastructure/persistence/sqlite/database.js';
 import { MigrationRunner } from '../../src/infrastructure/persistence/sqlite/migration-runner.js';
@@ -8,6 +13,77 @@ import { createProfileEvent, createProfileIdentity } from '../fixtures/profile-e
 import { createSqliteTestContext } from '../helpers/sqlite-test-context.js';
 
 describe('SqliteProfileEventStore', () => {
+  it('rejects a typed event with statusAfter before writing and never projects typed status', () => {
+    const context = createSqliteTestContext();
+
+    try {
+      const store = new SqliteProfileEventStore(context.database);
+      const event = createProfileRegisteredEvent({
+        identity: createProfileEvent().identity,
+        idempotencyKey: 'typed-event-status-01',
+        profileId: 'profile-typed-01',
+        occurredAt: '2026-06-01T12:00:00.000Z',
+      });
+      const malformed = {
+        ...event,
+        statusAfter: ProfileStatus.Accepted,
+      } as unknown as ProfileEvent;
+
+      expect(() => store.append(malformed)).toThrow(InvalidProfileEventError);
+      expect(context.database.prepare('SELECT COUNT(*) AS count FROM profiles').get()).toEqual({
+        count: 0,
+      });
+
+      const result = store.append(event);
+
+      expect(result.currentStatus).toBe(ProfileStatus.Unreviewed);
+      expect(store.findByIdentity(event.identity)?.status).toBe(ProfileStatus.Unreviewed);
+    } finally {
+      context.dispose();
+    }
+  });
+
+  it('ignores a typed row statusAfter when updating the legacy projection', () => {
+    const context = createSqliteTestContext();
+
+    try {
+      const store = new SqliteProfileEventStore(context.database);
+      const legacyEvent = createProfileEvent({
+        idempotencyKey: 'legacy-projection-base',
+        statusAfter: ProfileStatus.Accepted,
+        occurredAt: '2026-06-01T12:00:00.000Z',
+      });
+      const result = store.append(legacyEvent);
+
+      context.database
+        .prepare(
+          `INSERT INTO profile_events
+             (event_id, profile_id, idempotency_key, event_type, occurred_at, status_after)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          'typed-event-with-legacy-status',
+          result.profileId,
+          'typed-event-with-legacy-status',
+          'profile.registered',
+          '2026-06-03T12:00:00.000Z',
+          ProfileStatus.Dismissed,
+        );
+
+      store.append(
+        createProfileEvent({
+          identity: legacyEvent.identity,
+          idempotencyKey: 'legacy-projection-refresh',
+          occurredAt: '2026-06-02T12:00:00.000Z',
+        }),
+      );
+
+      expect(store.findByIdentity(legacyEvent.identity)?.status).toBe(ProfileStatus.Accepted);
+    } finally {
+      context.dispose();
+    }
+  });
+
   it('rolls back profile, identity, event, and projection after a post-insert projection failure', () => {
     const context = createSqliteTestContext();
 

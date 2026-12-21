@@ -1,10 +1,10 @@
 import { ContactInteractionStatus } from '../enums/contact-interaction-status.js';
 import { ContactInteractionType } from '../enums/contact-interaction-type.js';
-import { isReviewStatus, type ReviewDecisionType } from '../enums/review-status.js';
 import { InvalidContactInteractionError } from '../errors/invalid-contact-interaction-error.js';
 import { InvalidContactInteractionTransitionError } from '../errors/invalid-contact-interaction-transition-error.js';
 import { DoNotContactPolicy } from '../services/do-not-contact-policy.js';
 import { normalizeIsoTimestamp, normalizeRequiredText } from '../validation/domain-validation.js';
+import { Profile } from './profile.js';
 
 export interface ContactInteractionStatusChange {
   readonly status: ContactInteractionStatus;
@@ -15,8 +15,8 @@ export interface ContactInteractionStatusChange {
 export interface StartOutboundRequestInput {
   readonly id: string;
   readonly profileId: string;
+  readonly profile: Profile;
   readonly initiatedBy: string;
-  readonly reviewStatus: ReviewDecisionType;
   readonly occurredAt: string;
 }
 
@@ -59,13 +59,19 @@ export class ContactInteraction {
   ) {}
 
   public static startOutboundRequest(input: StartOutboundRequestInput): ContactInteraction {
-    const start = normalizeStartInput(input);
-
-    if (!isReviewStatus(input.reviewStatus)) {
-      throw new InvalidContactInteractionError('Review status is not supported.');
+    if (!(input.profile instanceof Profile)) {
+      throw new InvalidContactInteractionError('Outbound request requires a valid Profile.');
     }
 
-    DoNotContactPolicy.assertOutboundProposalAllowed(input.reviewStatus);
+    const start = normalizeStartInput(input);
+
+    if (input.profile.id !== start.profileId) {
+      throw new InvalidContactInteractionError(
+        'Outbound request profile ID must match the supplied Profile.',
+      );
+    }
+
+    DoNotContactPolicy.assertOutboundProposalAllowed(input.profile.reviewStatus);
 
     return new ContactInteraction(
       start.id,

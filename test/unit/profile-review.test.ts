@@ -85,6 +85,18 @@ describe('ProfileReview', () => {
     expect(blocked.history).not.toBe(rejected.history);
   });
 
+  it('prevents external mutation of decisions and the retained history', () => {
+    const decision = approve();
+    const review = ProfileReview.start('profile-01').record(decision);
+
+    expect(Object.isFrozen(decision)).toBe(true);
+    expect(Object.isFrozen(review)).toBe(true);
+    expect(Object.isFrozen(review.history)).toBe(true);
+    expect(() => (review.history as ReviewDecision[]).push(reject())).toThrow();
+    expect(review.history).toHaveLength(1);
+    expect(review.currentStatus).toBe(ReviewStatus.Approved);
+  });
+
   it('allows normal review changes between non-DoNotContact statuses', () => {
     const approved = ProfileReview.start('profile-01').record(approve());
     const reopened = approved.record(reopen('2026-06-02T12:00:00.000Z'));
