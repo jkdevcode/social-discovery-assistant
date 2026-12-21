@@ -4,13 +4,16 @@ import {
   type StartOutboundRequestInput,
 } from '../../src/domain/entities/contact-interaction.js';
 import { Profile } from '../../src/domain/entities/profile.js';
+import { ProfileReview } from '../../src/domain/entities/profile-review.js';
 import { ContactInteractionStatus } from '../../src/domain/enums/contact-interaction-status.js';
 import { ContactInteractionType } from '../../src/domain/enums/contact-interaction-type.js';
+import { ReviewReasonCode } from '../../src/domain/enums/review-reason-code.js';
 import { ReviewStatus, type ReviewDecisionType } from '../../src/domain/enums/review-status.js';
 import { DoNotContactBlockedError } from '../../src/domain/errors/do-not-contact-blocked-error.js';
 import { InvalidContactInteractionError } from '../../src/domain/errors/invalid-contact-interaction-error.js';
 import { InvalidContactInteractionTransitionError } from '../../src/domain/errors/invalid-contact-interaction-transition-error.js';
-import { createIdentity } from '../fixtures/domain-fixtures.js';
+import { InvalidProfileStateError } from '../../src/domain/errors/invalid-profile-state-error.js';
+import { createDecision, createIdentity } from '../fixtures/domain-fixtures.js';
 
 function createProfile(
   id = 'profile-01',
@@ -79,6 +82,21 @@ describe('ContactInteraction', () => {
     expect(() =>
       startPending({ profile: createProfile('profile-01', ReviewStatus.DoNotContact) }),
     ).toThrow(DoNotContactBlockedError);
+  });
+
+  it('keeps a restored DoNotContact profile blocked after rejecting a restarted-review bypass', () => {
+    const profile = createProfile('profile-01', ReviewStatus.DoNotContact);
+    const bypass = ProfileReview.start(profile.id).record(
+      createDecision({
+        id: 'decision-bypass-dnc-contact',
+        decision: ReviewStatus.Approved,
+        reasonCode: ReviewReasonCode.Relevant,
+      }),
+    );
+
+    expect(() => profile.applyReview(bypass)).toThrow(InvalidProfileStateError);
+    expect(profile.reviewStatus).toBe(ReviewStatus.DoNotContact);
+    expect(() => startPending({ profile })).toThrow(DoNotContactBlockedError);
   });
 
   it('rejects a Profile that does not match the request profile ID', () => {

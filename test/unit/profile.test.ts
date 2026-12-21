@@ -239,6 +239,88 @@ describe('Profile', () => {
     expect(profile.review.history).toEqual([]);
   });
 
+  it('does not allow approval to bypass a restored DoNotContact projection with empty history', () => {
+    const profile = Profile.create({
+      ...BASE_PROFILE_INPUT,
+      status: ProfileStatus.DoNotContact,
+    });
+    const restartedReview = ProfileReview.start(profile.id).record(
+      createDecision({
+        id: 'decision-bypass-dnc',
+        decision: ReviewStatus.Approved,
+        reasonCode: ReviewReasonCode.Relevant,
+      }),
+    );
+
+    expect(profile.review.history).toEqual([]);
+    expect(() => profile.applyReview(restartedReview)).toThrow(InvalidProfileStateError);
+    expect(profile.reviewStatus).toBe(ReviewStatus.DoNotContact);
+    expect(profile.status).toBe(ProfileStatus.DoNotContact);
+  });
+
+  it('allows explicit DoNotContact removal from a restored projection without inventing history', () => {
+    const profile = Profile.create({
+      ...BASE_PROFILE_INPUT,
+      reviewStatus: ReviewStatus.DoNotContact,
+    });
+    const removal = profile.review.record(
+      createDecision({
+        id: 'decision-remove-restored-dnc',
+        decision: ReviewStatus.PendingReview,
+        reasonCode: ReviewReasonCode.RemoveDoNotContact,
+      }),
+    );
+    const reopened = profile.applyReview(removal);
+
+    expect(profile.review.history).toEqual([]);
+    expect(reopened.reviewStatus).toBe(ReviewStatus.PendingReview);
+    expect(reopened.review.history).toEqual([removal.history[0]]);
+    expect(reopened.review.history.map((decision) => decision.id)).toEqual([
+      'decision-remove-restored-dnc',
+    ]);
+  });
+
+  it('continues available review history and rejects a restarted replacement', () => {
+    const profile = Profile.create(BASE_PROFILE_INPUT);
+    const approved = profile.applyReview(
+      ProfileReview.start(profile.id).record(
+        createDecision({
+          id: 'decision-history-approve',
+          decision: ReviewStatus.Approved,
+          reasonCode: ReviewReasonCode.Relevant,
+        }),
+      ),
+    );
+    const rejected = approved.applyReview(
+      approved.review.record(
+        createDecision({
+          id: 'decision-history-reject',
+          decision: ReviewStatus.Rejected,
+          reasonCode: ReviewReasonCode.NotRelevant,
+          decidedAt: '2026-06-02T12:00:00.000Z',
+        }),
+      ),
+    );
+    const restartedReplacement = ProfileReview.start(profile.id).record(
+      createDecision({
+        id: 'decision-history-restarted',
+        decision: ReviewStatus.Approved,
+        reasonCode: ReviewReasonCode.Relevant,
+      }),
+    );
+
+    expect(rejected.reviewStatus).toBe(ReviewStatus.Rejected);
+    expect(rejected.review.history.map((decision) => decision.id)).toEqual([
+      'decision-history-approve',
+      'decision-history-reject',
+    ]);
+    expect(() => rejected.applyReview(restartedReplacement)).toThrow(InvalidProfileStateError);
+    expect(rejected.review.history.map((decision) => decision.id)).toEqual([
+      'decision-history-approve',
+      'decision-history-reject',
+    ]);
+  });
+
   it('allows explicit DoNotContact removal from the profile review and preserves history', () => {
     const profile = Profile.create(BASE_PROFILE_INPUT);
     const approved = profile.applyReview(

@@ -98,22 +98,10 @@ export class ProfileReview {
       );
     }
 
-    if (this.currentStatus === ReviewStatus.DoNotContact) {
-      if (!DoNotContactPolicy.isValidRemovalDecision(decision)) {
-        throw new InvalidReviewTransitionError(
-          'DoNotContact can only be removed with an explicit PendingReview decision and RemoveDoNotContact reason.',
-        );
-      }
-    } else if (decision.reasonCode === ReviewReasonCode.RemoveDoNotContact) {
-      throw new InvalidReviewTransitionError(
-        'RemoveDoNotContact is only valid when removing an active DoNotContact status.',
-      );
-    }
+    const transitionError = ProfileReview.getTransitionError(this.currentStatus, decision);
 
-    if (decision.decision === this.currentStatus) {
-      throw new InvalidReviewTransitionError(
-        'A new review decision must change the review status.',
-      );
+    if (transitionError !== undefined) {
+      throw new InvalidReviewTransitionError(transitionError);
     }
 
     return new ProfileReview(this.profileId, decision.decision, [...this.history, decision]);
@@ -130,6 +118,36 @@ export class ProfileReview {
       return false;
     }
 
+    if (previous.history.length === 0 && this.history.length > 0) {
+      const firstDecision = this.history[0];
+
+      if (
+        firstDecision === undefined ||
+        ProfileReview.getTransitionError(previous.currentStatus, firstDecision) !== undefined
+      ) {
+        return false;
+      }
+    }
+
     return previous.history.every((decision, index) => this.history[index]?.equals(decision));
+  }
+
+  private static getTransitionError(
+    currentStatus: ReviewDecisionType,
+    decision: ReviewDecision,
+  ): string | undefined {
+    if (currentStatus === ReviewStatus.DoNotContact) {
+      if (!DoNotContactPolicy.isValidRemovalDecision(decision)) {
+        return 'DoNotContact can only be removed with an explicit PendingReview decision and RemoveDoNotContact reason.';
+      }
+    } else if (decision.reasonCode === ReviewReasonCode.RemoveDoNotContact) {
+      return 'RemoveDoNotContact is only valid when removing an active DoNotContact status.';
+    }
+
+    if (decision.decision === currentStatus) {
+      return 'A new review decision must change the review status.';
+    }
+
+    return undefined;
   }
 }
