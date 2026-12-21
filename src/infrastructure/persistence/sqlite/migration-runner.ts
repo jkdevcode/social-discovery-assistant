@@ -13,6 +13,7 @@ interface MigrationFile {
   readonly name: string;
   readonly sql: string;
   readonly checksum: string;
+  readonly requiresForeignKeysOff: boolean;
 }
 
 interface AppliedMigrationRow {
@@ -109,39 +110,71 @@ export class MigrationRunner implements MigrationService {
 
     for (const migration of migrations) {
       try {
-        const applied = this.database
-          .transaction(() => {
-            const existing = this.database
-              .prepare<[number], AppliedMigrationRow>(
-                'SELECT version, name, checksum FROM schema_migrations WHERE version = ?',
-              )
-              .get(migration.version);
+        const foreignKeysWereEnabled =
+          migration.requiresForeignKeysOff &&
+          this.database.pragma('foreign_keys', { simple: true }) === 1;
 
-            if (existing !== undefined) {
-              if (existing.name !== migration.name) {
-                throw new MigrationDriftError(migration.version, existing.name);
+        if (foreignKeysWereEnabled) {
+          this.database.pragma('foreign_keys = OFF');
+        }
+
+        let applied: boolean;
+
+        try {
+          applied = this.database
+            .transaction(() => {
+              const existing = this.database
+                .prepare<[number], AppliedMigrationRow>(
+                  'SELECT version, name, checksum FROM schema_migrations WHERE version = ?',
+                )
+                .get(migration.version);
+
+              if (existing !== undefined) {
+                if (existing.name !== migration.name) {
+                  throw new MigrationDriftError(migration.version, existing.name);
+                }
+
+                if (existing.checksum !== null && existing.checksum !== migration.checksum) {
+                  throw new MigrationDriftError(migration.version, migration.name);
+                }
+
+                // Historical rows without a checksum stay explicitly unverified.
+                return false;
               }
 
-              if (existing.checksum !== null && existing.checksum !== migration.checksum) {
-                throw new MigrationDriftError(migration.version, migration.name);
+              this.database.exec(migration.sql);
+
+              if (migration.requiresForeignKeysOff) {
+                const violations = this.database.pragma('foreign_key_check') as readonly unknown[];
+
+                if (violations.length > 0) {
+                  throw new PersistenceError(
+                    `Migration ${migration.version} left ${violations.length} foreign-key violation(s).`,
+                  );
+                }
               }
 
-              // Historical rows without a checksum stay explicitly unverified.
-              return false;
-            }
+              this.database
+                .prepare(
+                  `INSERT INTO schema_migrations
+                     (version, name, checksum, applied_at)
+                   VALUES (?, ?, ?, ?)`,
+                )
+                .run(
+                  migration.version,
+                  migration.name,
+                  migration.checksum,
+                  new Date().toISOString(),
+                );
 
-            this.database.exec(migration.sql);
-            this.database
-              .prepare(
-                `INSERT INTO schema_migrations
-                   (version, name, checksum, applied_at)
-                 VALUES (?, ?, ?, ?)`,
-              )
-              .run(migration.version, migration.name, migration.checksum, new Date().toISOString());
-
-            return true;
-          })
-          .immediate();
+              return true;
+            })
+            .immediate();
+        } finally {
+          if (foreignKeysWereEnabled) {
+            this.database.pragma('foreign_keys = ON');
+          }
+        }
 
         if (applied) {
           appliedCount += 1;
@@ -227,6 +260,7 @@ export class MigrationRunner implements MigrationService {
           name: match[2].replaceAll('_', '-'),
           sql,
           checksum: createHash('sha256').update(sql, 'utf8').digest('hex'),
+          requiresForeignKeysOff: /^-- @sqlite-requires-foreign-keys-off\s*$/m.test(sql),
         };
       });
 

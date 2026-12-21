@@ -1,7 +1,19 @@
 import { describe, expect, it } from 'vitest';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { IdempotencyConflictError } from '../../src/application/errors/idempotency-conflict-error.js';
+import { createLegacyProfileEvent } from '../../src/domain/entities/profile-event.js';
+import { ProfileStatus } from '../../src/domain/enums/profile-status.js';
 import { SqliteProfileEventStore } from '../../src/infrastructure/persistence/sqlite/sqlite-profile-event-store.js';
-import { createProfileEvent } from '../fixtures/profile-event-fixtures.js';
+import { MigrationRunner } from '../../src/infrastructure/persistence/sqlite/migration-runner.js';
+import { createProfileEvent, createProfileIdentity } from '../fixtures/profile-event-fixtures.js';
 import { createSqliteTestContext } from '../helpers/sqlite-test-context.js';
+
+const INITIAL_MIGRATION_PATH = fileURLToPath(
+  new URL('../../migrations/001_initial_schema.sql', import.meta.url),
+);
 
 describe('SQLite migrations', () => {
   it('creates a database and applies migrations once', () => {
@@ -10,26 +22,400 @@ describe('SQLite migrations', () => {
     try {
       expect(context.migrations.getStatus()).toEqual({
         applied: 0,
-        pending: 1,
-        total: 1,
-        pendingNames: ['initial-schema'],
+        pending: 2,
+        total: 2,
+        pendingNames: ['initial-schema', 'versioned-event-payloads-and-do-not-contact'],
         unverified: 0,
         unverifiedNames: [],
       });
 
-      expect(context.migrations.migrateUp()).toBe(1);
+      expect(context.migrations.migrateUp()).toBe(2);
       expect(context.migrations.migrateUp()).toBe(0);
       expect(context.migrations.getStatus()).toEqual({
-        applied: 1,
+        applied: 2,
         pending: 0,
-        total: 1,
+        total: 2,
         pendingNames: [],
         unverified: 0,
         unverifiedNames: [],
       });
       expect(context.database.pragma('integrity_check', { simple: true })).toBe('ok');
+      expect(context.database.pragma('foreign_key_check')).toEqual([]);
     } finally {
       context.dispose();
+    }
+  });
+
+  it('preserves historical rows, relationships, indexes, and append-only triggers while expanding status checks', () => {
+    const migrationRoot = mkdtempSync(join(tmpdir(), 'social-discovery-initial-only-'));
+    const initialMigrationsDirectory = join(migrationRoot, 'migrations');
+    mkdirSync(initialMigrationsDirectory);
+    writeFileSync(
+      join(initialMigrationsDirectory, '001_initial_schema.sql'),
+      readFileSync(INITIAL_MIGRATION_PATH, 'utf8'),
+      'utf8',
+    );
+    const context = createSqliteTestContext({ migrate: false });
+
+    try {
+      const initialRunner = new MigrationRunner(context.database, initialMigrationsDirectory);
+      expect(initialRunner.migrateUp()).toBe(1);
+
+      context.database.exec(`
+        INSERT INTO profiles (profile_id, current_status, first_seen_at, last_event_at)
+        VALUES ('legacy-profile', 'accepted', '2026-01-01T00:00:00.000Z', '2026-01-02T00:00:00.000Z');
+        INSERT INTO profile_identities
+          (profile_id, platform, identity_kind, identifier, is_primary)
+        VALUES ('legacy-profile', 'example-network', 'external-id', 'legacy-id', 1);
+        INSERT INTO profile_aliases
+          (alias_id, profile_id, alias, source, created_at)
+        VALUES ('legacy-alias', 'legacy-profile', 'old-name', 'migration-test', '2026-01-01T00:00:00.000Z');
+        INSERT INTO profile_events
+          (event_id, profile_id, idempotency_key, event_type, occurred_at, status_after)
+        VALUES (
+          'legacy-event',
+          'legacy-profile',
+          'legacy-key',
+          'legacy.profile-event',
+          '2026-01-02T00:00:00.000Z',
+          'accepted'
+        );
+      `);
+
+      const runner = new MigrationRunner(context.database);
+      expect(runner.migrateUp()).toBe(1);
+
+      expect(
+        context.database
+          .prepare<[string], { readonly status: string; readonly firstSeenAt: string }>(
+            `SELECT current_status AS status, first_seen_at AS firstSeenAt
+             FROM profiles WHERE profile_id = ?`,
+          )
+          .get('legacy-profile'),
+      ).toEqual({
+        status: 'accepted',
+        firstSeenAt: '2026-01-01T00:00:00.000Z',
+      });
+      expect(
+        context.database
+          .prepare<[], { readonly count: number }>(
+            `SELECT COUNT(*) AS count FROM profile_identities
+             WHERE profile_id = 'legacy-profile' AND identifier = 'legacy-id'`,
+          )
+          .get()?.count,
+      ).toBe(1);
+      expect(
+        context.database
+          .prepare<[], { readonly count: number }>(
+            `SELECT COUNT(*) AS count FROM profile_aliases
+             WHERE profile_id = 'legacy-profile' AND alias = 'old-name'`,
+          )
+          .get()?.count,
+      ).toBe(1);
+      expect(
+        context.database
+          .prepare<[], { readonly eventType: string; readonly statusAfter: string | null }>(
+            `SELECT event_type AS eventType, status_after AS statusAfter
+             FROM profile_events WHERE event_id = 'legacy-event'`,
+          )
+          .get(),
+      ).toEqual({
+        eventType: 'legacy.profile-event',
+        statusAfter: 'accepted',
+      });
+      expect(
+        context.database
+          .prepare<
+            [],
+            { readonly payloadSchemaVersion: number; readonly payloadJson: string | null }
+          >(
+            `SELECT event_schema_version AS payloadSchemaVersion, payload_json AS payloadJson
+             FROM profile_events WHERE event_id = 'legacy-event'`,
+          )
+          .get(),
+      ).toEqual({ payloadSchemaVersion: 0, payloadJson: null });
+
+      const schemaObjects = context.database
+        .prepare<[], { readonly type: string; readonly name: string }>(
+          `SELECT type, name FROM sqlite_master
+           WHERE name IN (
+             'profile_identities_one_primary',
+             'profile_events_by_profile_time',
+             'profile_events_are_append_only_update',
+             'profile_events_are_append_only_delete'
+           )
+           ORDER BY name`,
+        )
+        .all();
+      expect(schemaObjects).toEqual([
+        { type: 'trigger', name: 'profile_events_are_append_only_delete' },
+        { type: 'trigger', name: 'profile_events_are_append_only_update' },
+        { type: 'index', name: 'profile_events_by_profile_time' },
+        { type: 'index', name: 'profile_identities_one_primary' },
+      ]);
+
+      context.database
+        .prepare("UPDATE profiles SET current_status = 'do-not-contact' WHERE profile_id = ?")
+        .run('legacy-profile');
+      expect(() =>
+        context.database
+          .prepare("UPDATE profiles SET current_status = 'invalid' WHERE profile_id = ?")
+          .run('legacy-profile'),
+      ).toThrow();
+
+      context.database
+        .prepare(
+          `INSERT INTO profile_events
+             (event_id, profile_id, idempotency_key, event_type, occurred_at, status_after,
+              event_schema_version, payload_json)
+           VALUES ('dnc-event', 'legacy-profile', 'dnc-event-key', 'legacy.profile-event',
+                   '2026-01-03T00:00:00.000Z', 'do-not-contact', 1, '{}')`,
+        )
+        .run();
+      expect(() =>
+        context.database
+          .prepare(
+            `INSERT INTO profile_events
+               (event_id, profile_id, idempotency_key, event_type, occurred_at, status_after,
+                event_schema_version, payload_json)
+             VALUES ('invalid-event', 'legacy-profile', 'invalid-event-key', 'legacy.profile-event',
+                     '2026-01-04T00:00:00.000Z', 'invalid', 1, '{}')`,
+          )
+          .run(),
+      ).toThrow();
+      expect(() =>
+        context.database
+          .prepare(
+            `INSERT INTO profile_events
+               (event_id, profile_id, idempotency_key, event_type, occurred_at, status_after,
+                event_schema_version, payload_json)
+             VALUES ('invalid-version', 'legacy-profile', 'invalid-version-key',
+                     'legacy.profile-event', '2026-01-05T00:00:00.000Z', NULL, 2, '{}')`,
+          )
+          .run(),
+      ).toThrow();
+      expect(() =>
+        context.database
+          .prepare(
+            `INSERT INTO profile_events
+               (event_id, profile_id, idempotency_key, event_type, occurred_at, status_after,
+                event_schema_version, payload_json)
+             VALUES ('missing-payload', 'legacy-profile', 'missing-payload-key',
+                     'legacy.profile-event', '2026-01-06T00:00:00.000Z', NULL, 1, NULL)`,
+          )
+          .run(),
+      ).toThrow();
+      expect(() =>
+        context.database
+          .prepare('UPDATE profile_events SET status_after = ? WHERE event_id = ?')
+          .run('do-not-contact', 'dnc-event'),
+      ).toThrow();
+
+      expect(context.database.pragma('foreign_keys', { simple: true })).toBe(1);
+      expect(context.database.pragma('foreign_key_check')).toEqual([]);
+    } finally {
+      context.dispose();
+      rmSync(migrationRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('rolls back a failed table rebuild without leaving a partial schema', () => {
+    const migrationRoot = mkdtempSync(join(tmpdir(), 'social-discovery-failed-rebuild-'));
+    const initialMigrationsDirectory = join(migrationRoot, 'migrations');
+    mkdirSync(initialMigrationsDirectory);
+    writeFileSync(
+      join(initialMigrationsDirectory, '001_initial_schema.sql'),
+      readFileSync(INITIAL_MIGRATION_PATH, 'utf8'),
+      'utf8',
+    );
+    const context = createSqliteTestContext({ migrate: false });
+
+    try {
+      expect(new MigrationRunner(context.database, initialMigrationsDirectory).migrateUp()).toBe(1);
+      context.database.exec(`
+        INSERT INTO profiles (profile_id, current_status, first_seen_at, last_event_at)
+        VALUES ('rollback-profile', 'unreviewed', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
+        INSERT INTO profile_identities
+          (profile_id, platform, identity_kind, identifier, is_primary)
+        VALUES ('rollback-profile', 'example-network', 'external-id', 'rollback-id', 1);
+        INSERT INTO profile_events
+          (event_id, profile_id, idempotency_key, event_type, occurred_at, status_after)
+        VALUES (
+          'rollback-event',
+          'rollback-profile',
+          'rollback-key',
+          'legacy.profile-event',
+          '2026-01-01T00:00:00.000Z',
+          NULL
+        );
+        CREATE TRIGGER fail_version_two_tracking
+          BEFORE INSERT ON schema_migrations
+          WHEN NEW.version = 2
+          BEGIN
+            SELECT RAISE(ABORT, 'forced migration tracking failure');
+          END;
+      `);
+
+      expect(() => new MigrationRunner(context.database).migrateUp()).toThrow();
+      expect(
+        context.database
+          .prepare<[], { readonly count: number }>(
+            `SELECT COUNT(*) AS count FROM sqlite_master
+             WHERE type = 'table' AND name IN (
+               'profiles_new',
+               'profile_identities_new',
+               'profile_aliases_new',
+               'profile_events_new'
+             )`,
+          )
+          .get()?.count,
+      ).toBe(0);
+      expect(
+        context.database
+          .prepare<[], { readonly count: number }>(
+            'SELECT COUNT(*) AS count FROM schema_migrations WHERE version = 2',
+          )
+          .get()?.count,
+      ).toBe(0);
+      expect(
+        context.database
+          .prepare<[], { readonly count: number }>(
+            `SELECT COUNT(*) AS count FROM profiles
+             WHERE profile_id = 'rollback-profile'`,
+          )
+          .get()?.count,
+      ).toBe(1);
+      expect(
+        context.database
+          .prepare<[], { readonly count: number }>(
+            `SELECT COUNT(*) AS count FROM profile_identities
+             WHERE profile_id = 'rollback-profile' AND identifier = 'rollback-id'`,
+          )
+          .get()?.count,
+      ).toBe(1);
+      expect(
+        context.database
+          .prepare<[], { readonly count: number }>(
+            `SELECT COUNT(*) AS count FROM profile_events
+             WHERE event_id = 'rollback-event'`,
+          )
+          .get()?.count,
+      ).toBe(1);
+      expect(
+        context.database
+          .prepare<[], { readonly name: string }>("PRAGMA table_info('profile_events')")
+          .all()
+          .map((column) => column.name),
+      ).toEqual([
+        'event_id',
+        'profile_id',
+        'idempotency_key',
+        'event_type',
+        'occurred_at',
+        'status_after',
+      ]);
+      expect(() =>
+        context.database
+          .prepare("UPDATE profiles SET current_status = 'do-not-contact' WHERE profile_id = ?")
+          .run('rollback-profile'),
+      ).toThrow();
+      expect(
+        context.database
+          .prepare<[], { readonly count: number }>(
+            `SELECT COUNT(*) AS count FROM sqlite_master
+             WHERE type = 'trigger' AND name = 'profile_events_are_append_only_delete'`,
+          )
+          .get()?.count,
+      ).toBe(1);
+      expect(
+        context.database
+          .prepare<[], { readonly count: number }>(
+            `SELECT COUNT(*) AS count FROM sqlite_master
+             WHERE type = 'trigger' AND name = 'profile_events_are_append_only_update'`,
+          )
+          .get()?.count,
+      ).toBe(1);
+      expect(context.database.pragma('foreign_keys', { simple: true })).toBe(1);
+      expect(context.database.pragma('foreign_key_check')).toEqual([]);
+    } finally {
+      context.dispose();
+      rmSync(migrationRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('reports an idempotency retry against an incomplete historical payload as unverifiable', () => {
+    const migrationRoot = mkdtempSync(join(tmpdir(), 'social-discovery-historical-event-'));
+    const initialMigrationsDirectory = join(migrationRoot, 'migrations');
+    mkdirSync(initialMigrationsDirectory);
+    writeFileSync(
+      join(initialMigrationsDirectory, '001_initial_schema.sql'),
+      readFileSync(INITIAL_MIGRATION_PATH, 'utf8'),
+      'utf8',
+    );
+    const context = createSqliteTestContext({ migrate: false });
+
+    try {
+      expect(new MigrationRunner(context.database, initialMigrationsDirectory).migrateUp()).toBe(1);
+      context.database.exec(`
+        INSERT INTO profiles (profile_id, current_status, first_seen_at, last_event_at)
+        VALUES ('historical-profile', 'accepted', '2026-01-01T00:00:00.000Z', '2026-01-02T00:00:00.000Z');
+        INSERT INTO profile_identities
+          (profile_id, platform, identity_kind, identifier, is_primary)
+        VALUES ('historical-profile', 'example-network', 'external-id', 'historical-id', 1);
+        INSERT INTO profile_events
+          (event_id, profile_id, idempotency_key, event_type, occurred_at, status_after)
+        VALUES (
+          'historical-event',
+          'historical-profile',
+          'historical-key',
+          'legacy.profile-event',
+          '2026-01-02T00:00:00.000Z',
+          'accepted'
+        );
+      `);
+      expect(new MigrationRunner(context.database).migrateUp()).toBe(1);
+
+      const retry = createLegacyProfileEvent({
+        identity: createProfileIdentity('historical-id', 'example-network'),
+        idempotencyKey: 'historical-key',
+        type: 'profile.discovered',
+        occurredAt: '2026-01-02T00:00:00.000Z',
+        statusAfter: ProfileStatus.Accepted,
+      });
+
+      let retryError: unknown;
+
+      try {
+        new SqliteProfileEventStore(context.database).append(retry);
+      } catch (error) {
+        retryError = error;
+      }
+
+      expect(retryError).toBeInstanceOf(IdempotencyConflictError);
+      expect((retryError as IdempotencyConflictError).reason).toBe(
+        'historical-payload-unavailable',
+      );
+      let identityConflict: unknown;
+
+      try {
+        new SqliteProfileEventStore(context.database).append(
+          createLegacyProfileEvent({
+            identity: createProfileIdentity('different-historical-id', 'example-network'),
+            idempotencyKey: retry.idempotencyKey,
+            type: 'profile.discovered',
+            occurredAt: retry.occurredAt,
+            statusAfter: ProfileStatus.Accepted,
+          }),
+        );
+      } catch (error) {
+        identityConflict = error;
+      }
+
+      expect(identityConflict).toBeInstanceOf(IdempotencyConflictError);
+      expect((identityConflict as IdempotencyConflictError).reason).toBe('different-content');
+    } finally {
+      context.dispose();
+      rmSync(migrationRoot, { recursive: true, force: true });
     }
   });
 
@@ -41,8 +427,9 @@ describe('SQLite migrations', () => {
         context.database
           .prepare(
             `INSERT INTO profile_events
-               (event_id, profile_id, idempotency_key, event_type, occurred_at)
-             VALUES ('orphan', 'missing-profile', 'orphan-key', 'profile.discovered', ?)`,
+               (event_id, profile_id, idempotency_key, event_type, occurred_at,
+                event_schema_version, payload_json)
+             VALUES ('orphan', 'missing-profile', 'orphan-key', 'profile.discovered', ?, 1, '{}')`,
           )
           .run('2026-01-01T12:00:00.000Z'),
       ).toThrow();

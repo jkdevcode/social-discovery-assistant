@@ -1,16 +1,158 @@
 import { describe, expect, it } from 'vitest';
+import { IdempotencyConflictError } from '../../src/application/errors/idempotency-conflict-error.js';
+import { ContactInteraction } from '../../src/domain/entities/contact-interaction.js';
+import { Profile } from '../../src/domain/entities/profile.js';
 import {
+  createContactConnectionEstablishedEvent,
+  createContactConversationStartedEvent,
+  createContactRequestCancelledEvent,
+  createContactRequestPendingEvent,
+  createLegacyProfileEvent,
+  createProfileAliasRecordedEvent,
+  createProfileAssociationConfirmedEvent,
+  createProfileObservationRecordedEvent,
   createProfileRegisteredEvent,
+  createReviewDecisionRecordedEvent,
   type ProfileEvent,
 } from '../../src/domain/entities/profile-event.js';
+import { ProfileAssociation } from '../../src/domain/entities/profile-association.js';
+import { AssociationEvidenceKind } from '../../src/domain/enums/association-evidence-kind.js';
 import { ProfileStatus } from '../../src/domain/enums/profile-status.js';
+import { ReviewReasonCode } from '../../src/domain/enums/review-reason-code.js';
+import { ReviewStatus } from '../../src/domain/enums/review-status.js';
 import { InvalidProfileEventError } from '../../src/domain/errors/invalid-profile-event-error.js';
-import { PersistenceError } from '../../src/infrastructure/errors/persistence-error.js';
-import { openSqliteDatabase } from '../../src/infrastructure/persistence/sqlite/database.js';
 import { MigrationRunner } from '../../src/infrastructure/persistence/sqlite/migration-runner.js';
 import { SqliteProfileEventStore } from '../../src/infrastructure/persistence/sqlite/sqlite-profile-event-store.js';
+import { openSqliteDatabase } from '../../src/infrastructure/persistence/sqlite/database.js';
+import { PersistenceError } from '../../src/infrastructure/errors/persistence-error.js';
+import { canonicalJson } from '../../src/infrastructure/persistence/sqlite/canonical-json.js';
+import {
+  createAlias,
+  createAvailableObservation,
+  createDecision,
+  createIdentity,
+  EXAMPLE_PLATFORM,
+  OTHER_PLATFORM,
+} from '../fixtures/domain-fixtures.js';
 import { createProfileEvent, createProfileIdentity } from '../fixtures/profile-event-fixtures.js';
 import { createSqliteTestContext } from '../helpers/sqlite-test-context.js';
+
+const OCCURRED_AT = '2026-06-01T12:00:00.000Z';
+const EVENT_PAYLOAD_SCHEMA_VERSION = 1;
+
+function createPersistableEvents() {
+  const identity = createIdentity('persist-all-variants');
+  const association = ProfileAssociation.create({
+    id: 'association-persist',
+    sourceProfileId: 'profile-source',
+    sourcePlatform: EXAMPLE_PLATFORM,
+    targetProfileId: 'profile-target',
+    targetPlatform: OTHER_PLATFORM,
+    evidenceKind: AssociationEvidenceKind.OfficialCrossLink,
+    evidenceReference: 'https://example-network.test/source/links',
+    confirmedBy: 'operator-01',
+    confirmedAt: OCCURRED_AT,
+  });
+  const profile = Profile.create({
+    id: 'profile-persist',
+    identity,
+    reviewStatus: ReviewStatus.Approved,
+    firstSeenAt: OCCURRED_AT,
+    lastEventAt: OCCURRED_AT,
+  });
+  const pending = ContactInteraction.startOutboundRequest({
+    id: 'interaction-persist',
+    profileId: profile.id,
+    profile,
+    initiatedBy: 'operator-01',
+    occurredAt: OCCURRED_AT,
+  });
+  const cancelled = pending.cancelRequest({ occurredAt: '2026-06-02T12:00:00.000Z' });
+  const connected = pending.establishConnection({ occurredAt: '2026-06-02T12:00:00.000Z' });
+  const conversation = connected.startConversation({ occurredAt: '2026-06-03T12:00:00.000Z' });
+
+  return [
+    createLegacyProfileEvent({
+      identity,
+      idempotencyKey: 'persist-legacy',
+      type: 'legacy.profile-scraped',
+      occurredAt: OCCURRED_AT,
+      statusAfter: ProfileStatus.DoNotContact,
+    }),
+    createProfileRegisteredEvent({
+      identity,
+      idempotencyKey: 'persist-registered',
+      profileId: profile.id,
+      occurredAt: OCCURRED_AT,
+    }),
+    createProfileAliasRecordedEvent({
+      identity,
+      idempotencyKey: 'persist-alias',
+      profileId: profile.id,
+      alias: createAlias('persisted-alias', { recordedAt: OCCURRED_AT }),
+    }),
+    createProfileAssociationConfirmedEvent({
+      identity,
+      idempotencyKey: 'persist-association',
+      association,
+    }),
+    createProfileObservationRecordedEvent({
+      identity,
+      idempotencyKey: 'persist-observation',
+      observation: createAvailableObservation({
+        id: 'observation-persist',
+        profileId: profile.id,
+      }),
+    }),
+    createReviewDecisionRecordedEvent({
+      identity,
+      idempotencyKey: 'persist-review',
+      decision: createDecision({
+        id: 'decision-persist',
+        profileId: profile.id,
+        decision: ReviewStatus.Approved,
+        reasonCode: ReviewReasonCode.Relevant,
+        decidedAt: OCCURRED_AT,
+      }),
+    }),
+    createContactRequestPendingEvent({
+      identity,
+      idempotencyKey: 'persist-pending',
+      interaction: pending,
+    }),
+    createContactRequestCancelledEvent({
+      identity,
+      idempotencyKey: 'persist-cancelled',
+      interaction: cancelled,
+    }),
+    createContactConnectionEstablishedEvent({
+      identity,
+      idempotencyKey: 'persist-connected',
+      interaction: connected,
+    }),
+    createContactConversationStartedEvent({
+      identity,
+      idempotencyKey: 'persist-conversation',
+      interaction: conversation,
+    }),
+  ] as const;
+}
+
+function reverseObjectKeys(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(reverseObjectKeys);
+  }
+
+  if (value !== null && typeof value === 'object') {
+    return Object.fromEntries(
+      Object.entries(value)
+        .reverse()
+        .map(([key, nested]) => [key, reverseObjectKeys(nested)]),
+    );
+  }
+
+  return value;
+}
 
 describe('SqliteProfileEventStore', () => {
   it('rejects a typed event with statusAfter before writing and never projects typed status', () => {
@@ -58,8 +200,9 @@ describe('SqliteProfileEventStore', () => {
       context.database
         .prepare(
           `INSERT INTO profile_events
-             (event_id, profile_id, idempotency_key, event_type, occurred_at, status_after)
-           VALUES (?, ?, ?, ?, ?, ?)`,
+             (event_id, profile_id, idempotency_key, event_type, occurred_at, status_after,
+              event_schema_version, payload_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           'typed-event-with-legacy-status',
@@ -68,6 +211,8 @@ describe('SqliteProfileEventStore', () => {
           'profile.registered',
           '2026-06-03T12:00:00.000Z',
           ProfileStatus.Dismissed,
+          EVENT_PAYLOAD_SCHEMA_VERSION,
+          '{}',
         );
 
       store.append(
@@ -79,6 +224,149 @@ describe('SqliteProfileEventStore', () => {
       );
 
       expect(store.findByIdentity(legacyEvent.identity)?.status).toBe(ProfileStatus.Accepted);
+    } finally {
+      context.dispose();
+    }
+  });
+
+  it('persists the complete payload of every event variant at the current schema version', () => {
+    const context = createSqliteTestContext();
+
+    try {
+      const store = new SqliteProfileEventStore(context.database);
+      const events = createPersistableEvents();
+
+      for (const event of events) {
+        store.append(event);
+      }
+
+      const readEvent = context.database.prepare<
+        [string],
+        {
+          readonly eventType: string;
+          readonly statusAfter: string | null;
+          readonly schemaVersion: number;
+          readonly payloadJson: string | null;
+        }
+      >(
+        `SELECT
+           event_type AS eventType,
+           status_after AS statusAfter,
+           event_schema_version AS schemaVersion,
+           payload_json AS payloadJson
+         FROM profile_events
+         WHERE idempotency_key = ?`,
+      );
+
+      for (const event of events) {
+        const row = readEvent.get(event.idempotencyKey);
+
+        expect(row?.eventType).toBe(event.type);
+        expect(row?.schemaVersion).toBe(EVENT_PAYLOAD_SCHEMA_VERSION);
+        expect(row?.payloadJson).toBe(canonicalJson(event.payload));
+        expect(JSON.parse(row?.payloadJson ?? 'null') as unknown).toEqual(event.payload);
+        expect(row?.statusAfter).toBe(
+          event.type === 'legacy.profile-event' ? (event.statusAfter ?? null) : null,
+        );
+      }
+
+      const legacyPayload = readEvent.get('persist-legacy')?.payloadJson;
+      expect(JSON.parse(legacyPayload ?? 'null') as unknown).toEqual({
+        legacyType: 'legacy.profile-scraped',
+      });
+      expect(store.findByIdentity(events[0].identity)?.status).toBe(ProfileStatus.DoNotContact);
+    } finally {
+      context.dispose();
+    }
+  });
+
+  it('compares complete event content semantically for idempotent retries', () => {
+    const context = createSqliteTestContext();
+
+    try {
+      const store = new SqliteProfileEventStore(context.database);
+      const identity = createIdentity('semantic-event-profile');
+      const first = createProfileObservationRecordedEvent({
+        identity,
+        idempotencyKey: 'semantic-event-key',
+        observation: createAvailableObservation({
+          id: 'semantic-observation',
+          profileId: 'semantic-event-profile',
+        }),
+      });
+      const reordered = {
+        ...first,
+        payload: reverseObjectKeys(first.payload),
+      } as typeof first;
+
+      expect(store.append(first).inserted).toBe(true);
+      expect(store.append(reordered).inserted).toBe(false);
+
+      const payloadConflict = createProfileObservationRecordedEvent({
+        identity,
+        idempotencyKey: first.idempotencyKey,
+        observation: createAvailableObservation({
+          id: 'different-observation',
+          profileId: 'semantic-event-profile',
+        }),
+      });
+      expect(() => store.append(payloadConflict)).toThrow(IdempotencyConflictError);
+
+      const differentLegacyType = createLegacyProfileEvent({
+        identity,
+        idempotencyKey: 'semantic-legacy-key',
+        type: 'profile.discovered',
+        occurredAt: OCCURRED_AT,
+      });
+      store.append(differentLegacyType);
+      expect(() =>
+        store.append(
+          createLegacyProfileEvent({
+            identity,
+            idempotencyKey: differentLegacyType.idempotencyKey,
+            type: 'profile.updated',
+            occurredAt: differentLegacyType.occurredAt,
+          }),
+        ),
+      ).toThrow(IdempotencyConflictError);
+
+      const projectedEvent = createLegacyProfileEvent({
+        identity,
+        idempotencyKey: 'semantic-status-key',
+        type: 'review.decision-recorded',
+        occurredAt: OCCURRED_AT,
+        statusAfter: ProfileStatus.Accepted,
+      });
+      store.append(projectedEvent);
+      expect(() =>
+        store.append(
+          createLegacyProfileEvent({
+            identity,
+            idempotencyKey: projectedEvent.idempotencyKey,
+            type: 'review.decision-recorded',
+            occurredAt: projectedEvent.occurredAt,
+            statusAfter: ProfileStatus.Dismissed,
+          }),
+        ),
+      ).toThrow(IdempotencyConflictError);
+
+      const differentTypedEvent = createProfileRegisteredEvent({
+        identity,
+        idempotencyKey: 'semantic-type-key',
+        profileId: 'semantic-event-profile',
+        occurredAt: OCCURRED_AT,
+      });
+      store.append(differentTypedEvent);
+      expect(() =>
+        store.append(
+          createLegacyProfileEvent({
+            identity,
+            idempotencyKey: differentTypedEvent.idempotencyKey,
+            type: 'profile.registered',
+            occurredAt: differentTypedEvent.occurredAt,
+          }),
+        ),
+      ).toThrow(IdempotencyConflictError);
     } finally {
       context.dispose();
     }

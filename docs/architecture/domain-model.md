@@ -255,22 +255,27 @@ publicaciones. `ProfileIdentity` y las referencias de evidencia rechazan URLs co
 query o fragment. Las notas de revisión son texto de operador y deben mantenerse libres de
 secretos por parte de la capa de aplicación.
 
-### Puente de compatibilidad legado
-
-El adaptador SQLite existente y su contrato de Application siguen sin cambios. Para no romperlos:
+### Puente de compatibilidad legado y persistencia (Entrega 2)
 
 - `ProfileStatus` conserva los valores persistidos `unreviewed`, `accepted`, `dismissed`,
-  `contacted` y añade `do-not-contact` como valor de dominio legado (el `CHECK` de la migración
-  `001` no lo admite; no se persiste en Fase A).
+  `contacted` y `do-not-contact`. La migración `002` permite `do-not-contact` en las proyecciones
+  SQLite sin alterar el checksum ni el contenido histórico de `001`.
 - `Profile.create` sigue aceptando `{ id, identity, status, firstSeenAt, lastEventAt }`.
 - `ProfileEvent.create` (y `ProfileEvent.create(...)`) se mantiene como fábrica legada
   `createLegacyProfileEvent`: valida tipo, clave, timestamp y `statusAfter` como antes, y devuelve
   la variante `legacy.profile-event` con `payload: { legacyType }` y `statusAfter` opcional. El
-  adaptador SQLite guarda `event_type = 'legacy.profile-event'` y `status_after` para estos
-  eventos; las pruebas de integración/contrato existentes lo usan como puente.
-- Los eventos tipados nuevos no llevan `statusAfter`; el adaptador SQLite actual no persiste su
-  `payload` (limitación de persistencia pendiente de la Entrega 2). La validación runtime evita
-  que una instancia tipada mal formada modifique la proyección legada.
+  adaptador guarda `event_type`, `status_after` y el payload completo, incluido `legacyType`.
+- Cada fila nueva guarda `event_schema_version = 1` y `payload_json` canónico con todos los campos
+  del payload de la variante. Identidad, tipo, timestamp, clave idempotente y estado legado se
+  conservan en columnas; `payload_json` conserva el payload completo. Los eventos tipados no llevan
+  `statusAfter` y no alteran la proyección legada.
+- La migración `002` conserva filas anteriores como `event_schema_version = 0` y
+  `payload_json = NULL`: son historial incompleto, no payloads recuperados. Si una clave idempotente
+  corresponde a una fila incompleta, el store lanza `IdempotencyConflictError` con razón
+  `historical-payload-unavailable`, porque no puede demostrar equivalencia.
+- La idempotencia de filas nuevas compara versión, tipo, timestamp, identidad, estado de proyección y
+  payload completo. El serializador de Infrastructure ordena recursivamente claves de objetos,
+  conserva el orden de arrays y rechaza valores no representables de forma determinista.
 
 ## Errores de dominio
 
@@ -308,19 +313,17 @@ legado.
 
 ## Decisiones pendientes de persistencia (Fase B)
 
-No implementadas en Fase A; requieren migración y adaptadores nuevos:
+Fuera de la Entrega 2; requieren casos de uso o proyecciones adicionales:
 
 - tablas/proyecciones para observaciones, decisiones de revisión, asociaciones e interacciones de
-  contacto, o serialización de sus payloads en eventos append-only;
+  contacto a partir de los eventos ya persistidos;
 - cómo guardar el historial de `ProfileReview` (el diseño aprobado prevé eventos + proyección sin
   tabla independiente inicial) y cómo reconstruir `DoNotContact` desde eventos;
-- representación de `ProfileStatus.DoNotContact` en SQLite (el `CHECK` actual no lo permite) y
-  convivencia con los estados legados;
 - columnas/tipos para alias (`profile_aliases` actual no tiene `alias_type`) y asociaciones
   explícitas con evidencia;
 - persistencia de `ContactInteraction` como intentos independientes, con su historial de estados e
-  idempotencia;
-- mapeo de eventos tipados al puerto/schema existente (serialización de `payload`, actualización
-  de proyecciones, deduplicación por contenido completo) y migración del puente legado;
+  proyecciones de estado;
+- actualización de proyecciones específicas desde payloads tipados; hoy solo el estado legado se
+  proyecta desde eventos `legacy.profile-event`;
 - normalización específica por plataforma en adaptadores de fuente, siempre respetando las reglas
   de identidad y alias de este documento.

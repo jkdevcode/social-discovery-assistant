@@ -16,6 +16,9 @@ import {
 } from '../../../domain/value-objects/profile-identity.js';
 import { SocialPlatform } from '../../../domain/value-objects/social-platform.js';
 import { PersistenceError } from '../../errors/persistence-error.js';
+import { canonicalJson } from './canonical-json.js';
+
+const CURRENT_EVENT_PAYLOAD_SCHEMA_VERSION = 1;
 
 interface ProfileRow {
   readonly profileId: string;
@@ -36,9 +39,11 @@ interface ExistingEventRow {
   readonly eventType: string;
   readonly occurredAt: string;
   readonly statusAfter: string | null;
-  readonly platform: string;
-  readonly identityKind: string;
-  readonly identifier: string;
+  readonly eventSchemaVersion: number;
+  readonly payloadJson: string | null;
+  readonly platform: string | null;
+  readonly identityKind: string | null;
+  readonly identifier: string | null;
 }
 
 export class SqliteProfileEventStore implements ProfileEventStore {
@@ -46,9 +51,12 @@ export class SqliteProfileEventStore implements ProfileEventStore {
 
   public append(event: ProfileEvent): AppendProfileEventResult {
     assertValidProfileEvent(event);
+    const payloadJson = canonicalJson(event.payload);
 
     try {
-      return this.database.transaction(() => this.appendWithinTransaction(event)).immediate();
+      return this.database
+        .transaction(() => this.appendWithinTransaction(event, payloadJson))
+        .immediate();
     } catch (error) {
       if (
         error instanceof PersistenceError ||
@@ -76,34 +84,66 @@ export class SqliteProfileEventStore implements ProfileEventStore {
     return profile === undefined ? undefined : this.readSnapshot(profile.profileId);
   }
 
-  private appendWithinTransaction(event: ProfileEvent): AppendProfileEventResult {
+  private appendWithinTransaction(
+    event: ProfileEvent,
+    payloadJson: string,
+  ): AppendProfileEventResult {
     const statusAfter = event.type === 'legacy.profile-event' ? (event.statusAfter ?? null) : null;
 
     const existingEvent = this.database
       .prepare<[string], ExistingEventRow>(
         `SELECT
-           event.profile_id AS profileId,
-           event.event_type AS eventType,
-           event.occurred_at AS occurredAt,
-           event.status_after AS statusAfter,
-           identity.platform AS platform,
-           identity.identity_kind AS identityKind,
-           identity.identifier AS identifier
-         FROM profile_events AS event
-         JOIN profile_identities AS identity
-           ON identity.profile_id = event.profile_id AND identity.is_primary = 1
-         WHERE event.idempotency_key = ?`,
+            event.profile_id AS profileId,
+            event.event_type AS eventType,
+            event.occurred_at AS occurredAt,
+            event.status_after AS statusAfter,
+            event.event_schema_version AS eventSchemaVersion,
+            event.payload_json AS payloadJson,
+            identity.platform AS platform,
+            identity.identity_kind AS identityKind,
+            identity.identifier AS identifier
+          FROM profile_events AS event
+          LEFT JOIN profile_identities AS identity
+            ON identity.profile_id = event.profile_id AND identity.is_primary = 1
+          WHERE event.idempotency_key = ?`,
       )
       .get(event.idempotencyKey);
 
     if (existingEvent !== undefined) {
-      const sameEvent =
+      const sameKnownEnvelope =
         existingEvent.eventType === event.type &&
         existingEvent.occurredAt === event.occurredAt &&
         existingEvent.statusAfter === statusAfter &&
         existingEvent.platform === event.identity.platform.value &&
         existingEvent.identityKind === event.identity.kind &&
         existingEvent.identifier === event.identity.identifier;
+
+      if (!sameKnownEnvelope) {
+        throw new IdempotencyConflictError();
+      }
+
+      if (existingEvent.eventSchemaVersion === 0 && existingEvent.payloadJson === null) {
+        throw new IdempotencyConflictError('historical-payload-unavailable');
+      }
+
+      if (
+        existingEvent.eventSchemaVersion !== CURRENT_EVENT_PAYLOAD_SCHEMA_VERSION ||
+        existingEvent.payloadJson === null
+      ) {
+        throw new PersistenceError('Persisted event uses an unsupported payload schema version.');
+      }
+
+      let existingCanonicalPayload: string;
+
+      try {
+        existingCanonicalPayload = canonicalJson(JSON.parse(existingEvent.payloadJson) as unknown);
+      } catch (error) {
+        throw new PersistenceError('Persisted event payload is not valid canonical JSON.', {
+          cause: error,
+        });
+      }
+
+      const sameEvent = sameKnownEnvelope && existingCanonicalPayload === payloadJson;
 
       if (!sameEvent) {
         throw new IdempotencyConflictError();
@@ -151,8 +191,17 @@ export class SqliteProfileEventStore implements ProfileEventStore {
     this.database
       .prepare(
         `INSERT INTO profile_events
-           (event_id, profile_id, idempotency_key, event_type, occurred_at, status_after)
-         VALUES (?, ?, ?, ?, ?, ?)`,
+           (
+             event_id,
+             profile_id,
+             idempotency_key,
+             event_type,
+             occurred_at,
+             status_after,
+             event_schema_version,
+             payload_json
+           )
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         randomUUID(),
@@ -161,6 +210,8 @@ export class SqliteProfileEventStore implements ProfileEventStore {
         event.type,
         event.occurredAt,
         statusAfter,
+        CURRENT_EVENT_PAYLOAD_SCHEMA_VERSION,
+        payloadJson,
       );
 
     this.database

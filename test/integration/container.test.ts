@@ -13,7 +13,7 @@ describe('application container', () => {
     );
 
     try {
-      expect(container.migrations.migrateUp()).toBe(1);
+      expect(container.migrations.migrateUp()).toBe(2);
 
       const event = createProfileEvent({
         idempotencyKey: 'container-event-01',
