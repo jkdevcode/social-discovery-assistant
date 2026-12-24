@@ -1,6 +1,8 @@
 import type Database from 'better-sqlite3';
 import { Doctor } from '../application/use-cases/doctor.js';
+import { ImportDiscoveredProfile } from '../application/use-cases/import-discovered-profile.js';
 import type { ApplicationUnitOfWork } from '../application/ports/application-unit-of-work.js';
+import type { DiscoverySource } from '../application/ports/discovery-source.js';
 import type { MigrationService } from '../application/ports/migration-service.js';
 import type { AppConfig } from '../infrastructure/config/config.js';
 import { createLogger } from '../infrastructure/logging/logger.js';
@@ -10,6 +12,7 @@ import { SqliteDoctorDiagnostics } from '../infrastructure/persistence/sqlite/sq
 import { SqliteProfileEventStore } from '../infrastructure/persistence/sqlite/sqlite-profile-event-store.js';
 import { SqliteUnitOfWork } from '../infrastructure/persistence/sqlite/sqlite-unit-of-work.js';
 import type { ProfileEventStore } from '../application/ports/profile-event-store.js';
+import { SimulatedDiscoveryAdapter } from '../infrastructure/discovery/simulated-discovery-adapter.js';
 
 export interface AppContainer {
   readonly logger: ReturnType<typeof createLogger>;
@@ -18,6 +21,8 @@ export interface AppContainer {
   readonly profileEventStore: ProfileEventStore;
   readonly unitOfWork: ApplicationUnitOfWork;
   readonly doctor: Doctor;
+  readonly importDiscoveredProfile: ImportDiscoveredProfile;
+  readonly discoverySource: DiscoverySource;
   close(): void;
 }
 
@@ -46,6 +51,7 @@ export function createContainer(config: AppConfig): AppContainer {
       diagnostics,
     );
     const unitOfWork = new SqliteUnitOfWork(database);
+    const discoverySource = new SimulatedDiscoveryAdapter();
 
     return {
       logger,
@@ -54,6 +60,8 @@ export function createContainer(config: AppConfig): AppContainer {
       profileEventStore: new SqliteProfileEventStore(database),
       unitOfWork,
       doctor,
+      importDiscoveredProfile: new ImportDiscoveredProfile(unitOfWork),
+      discoverySource,
       close: () => database.close(),
     };
   } catch (error) {
