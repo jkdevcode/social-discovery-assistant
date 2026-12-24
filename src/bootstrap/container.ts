@@ -1,5 +1,6 @@
 import type Database from 'better-sqlite3';
 import { Doctor } from '../application/use-cases/doctor.js';
+import type { ApplicationUnitOfWork } from '../application/ports/application-unit-of-work.js';
 import type { MigrationService } from '../application/ports/migration-service.js';
 import type { AppConfig } from '../infrastructure/config/config.js';
 import { createLogger } from '../infrastructure/logging/logger.js';
@@ -7,6 +8,7 @@ import { openSqliteDatabase } from '../infrastructure/persistence/sqlite/databas
 import { MigrationRunner } from '../infrastructure/persistence/sqlite/migration-runner.js';
 import { SqliteDoctorDiagnostics } from '../infrastructure/persistence/sqlite/sqlite-doctor-diagnostics.js';
 import { SqliteProfileEventStore } from '../infrastructure/persistence/sqlite/sqlite-profile-event-store.js';
+import { SqliteUnitOfWork } from '../infrastructure/persistence/sqlite/sqlite-unit-of-work.js';
 import type { ProfileEventStore } from '../application/ports/profile-event-store.js';
 
 export interface AppContainer {
@@ -14,6 +16,7 @@ export interface AppContainer {
   readonly database: Database.Database;
   readonly migrations: MigrationService;
   readonly profileEventStore: ProfileEventStore;
+  readonly unitOfWork: ApplicationUnitOfWork;
   readonly doctor: Doctor;
   close(): void;
 }
@@ -42,12 +45,14 @@ export function createContainer(config: AppConfig): AppContainer {
       },
       diagnostics,
     );
+    const unitOfWork = new SqliteUnitOfWork(database);
 
     return {
       logger,
       database,
       migrations,
       profileEventStore: new SqliteProfileEventStore(database),
+      unitOfWork,
       doctor,
       close: () => database.close(),
     };

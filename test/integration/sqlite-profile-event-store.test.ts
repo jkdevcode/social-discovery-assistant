@@ -31,7 +31,6 @@ import {
   createAvailableObservation,
   createDecision,
   createIdentity,
-  EXAMPLE_PLATFORM,
   OTHER_PLATFORM,
 } from '../fixtures/domain-fixtures.js';
 import { createProfileEvent, createProfileIdentity } from '../fixtures/profile-event-fixtures.js';
@@ -44,8 +43,8 @@ function createPersistableEvents() {
   const identity = createIdentity('persist-all-variants');
   const association = ProfileAssociation.create({
     id: 'association-persist',
-    sourceProfileId: 'profile-source',
-    sourcePlatform: EXAMPLE_PLATFORM,
+    sourceProfileId: 'profile-persist',
+    sourcePlatform: identity.platform,
     targetProfileId: 'profile-target',
     targetPlatform: OTHER_PLATFORM,
     evidenceKind: AssociationEvidenceKind.OfficialCrossLink,
@@ -72,18 +71,18 @@ function createPersistableEvents() {
   const conversation = connected.startConversation({ occurredAt: '2026-06-03T12:00:00.000Z' });
 
   return [
+    createProfileRegisteredEvent({
+      identity,
+      idempotencyKey: 'persist-registered',
+      profileId: profile.id,
+      occurredAt: OCCURRED_AT,
+    }),
     createLegacyProfileEvent({
       identity,
       idempotencyKey: 'persist-legacy',
       type: 'legacy.profile-scraped',
       occurredAt: OCCURRED_AT,
       statusAfter: ProfileStatus.DoNotContact,
-    }),
-    createProfileRegisteredEvent({
-      identity,
-      idempotencyKey: 'persist-registered',
-      profileId: profile.id,
-      occurredAt: OCCURRED_AT,
     }),
     createProfileAliasRecordedEvent({
       identity,
@@ -201,8 +200,9 @@ describe('SqliteProfileEventStore', () => {
         .prepare(
           `INSERT INTO profile_events
              (event_id, profile_id, idempotency_key, event_type, occurred_at, status_after,
-              event_schema_version, payload_json)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+              event_schema_version, payload_json,
+              event_platform, event_identity_kind, event_identifier)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           'typed-event-with-legacy-status',
@@ -213,6 +213,9 @@ describe('SqliteProfileEventStore', () => {
           ProfileStatus.Dismissed,
           EVENT_PAYLOAD_SCHEMA_VERSION,
           '{}',
+          legacyEvent.identity.platform.value,
+          legacyEvent.identity.kind,
+          legacyEvent.identity.identifier,
         );
 
       store.append(
@@ -294,6 +297,16 @@ describe('SqliteProfileEventStore', () => {
           profileId: 'semantic-event-profile',
         }),
       });
+      expect(
+        store.append(
+          createProfileRegisteredEvent({
+            identity,
+            idempotencyKey: 'semantic-event-registration',
+            profileId: 'semantic-event-profile',
+            occurredAt: OCCURRED_AT,
+          }),
+        ).inserted,
+      ).toBe(true);
       const reordered = {
         ...first,
         payload: reverseObjectKeys(first.payload),
@@ -391,7 +404,7 @@ describe('SqliteProfileEventStore', () => {
         store.append(
           createProfileEvent({
             idempotencyKey: 'rollback-event-01',
-            type: 'review.decision-recorded',
+            type: 'profile.discovered',
             statusAfter: ProfileStatus.Accepted,
           }),
         ),
@@ -414,7 +427,7 @@ describe('SqliteProfileEventStore', () => {
     const context = createSqliteTestContext();
     const event = createProfileEvent({
       idempotencyKey: 'persistent-event-01',
-      type: 'review.decision-recorded',
+      type: 'profile.discovered',
       statusAfter: ProfileStatus.Dismissed,
     });
     const firstStore = new SqliteProfileEventStore(context.database);
@@ -479,13 +492,13 @@ describe('SqliteProfileEventStore', () => {
       const store = new SqliteProfileEventStore(context.database);
       const newerEvent = createProfileEvent({
         idempotencyKey: 'ordered-event-newer',
-        type: 'review.decision-recorded',
+        type: 'profile.discovered',
         occurredAt: '2026-01-02T12:00:00.000Z',
         statusAfter: ProfileStatus.Accepted,
       });
       const olderEvent = createProfileEvent({
         idempotencyKey: 'ordered-event-older',
-        type: 'review.decision-recorded',
+        type: 'profile.discovered',
         occurredAt: '2026-01-01T12:00:00.000Z',
         statusAfter: ProfileStatus.Dismissed,
       });

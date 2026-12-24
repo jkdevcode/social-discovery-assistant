@@ -1,5 +1,11 @@
-import { ContactInteractionStatus } from '../enums/contact-interaction-status.js';
-import { ContactInteractionType } from '../enums/contact-interaction-type.js';
+import {
+  ContactInteractionStatus,
+  isContactInteractionStatus,
+} from '../enums/contact-interaction-status.js';
+import {
+  ContactInteractionType,
+  isContactInteractionType,
+} from '../enums/contact-interaction-type.js';
 import { InvalidContactInteractionError } from '../errors/invalid-contact-interaction-error.js';
 import { InvalidContactInteractionTransitionError } from '../errors/invalid-contact-interaction-transition-error.js';
 import { DoNotContactPolicy } from '../services/do-not-contact-policy.js';
@@ -27,6 +33,14 @@ export interface RecordManualConnectionInput {
   readonly occurredAt: string;
 }
 
+export interface RestoreContactInteractionInput {
+  readonly id: string;
+  readonly profileId: string;
+  readonly type: ContactInteractionType;
+  readonly initiatedBy: string;
+  readonly history: readonly ContactInteractionStatusChange[];
+}
+
 export interface ContactInteractionTransitionInput {
   readonly occurredAt: string;
   readonly recordedBy?: string;
@@ -47,6 +61,8 @@ interface NormalizedStartInput {
  * - ConnectionEstablished and ConversationStarted are distinct, ordered status changes.
  */
 export class ContactInteraction {
+  public readonly history: readonly ContactInteractionStatusChange[];
+
   private constructor(
     public readonly id: string,
     public readonly profileId: string,
@@ -55,8 +71,99 @@ export class ContactInteraction {
     public readonly initiatedBy: string,
     public readonly startedAt: string,
     public readonly updatedAt: string,
-    public readonly history: readonly ContactInteractionStatusChange[],
-  ) {}
+    history: readonly ContactInteractionStatusChange[],
+  ) {
+    this.history = Object.freeze(history.map((change) => Object.freeze({ ...change })));
+    Object.freeze(this);
+  }
+
+  /**
+   * Restores a persisted interaction from its complete, validated history.
+   * Unlike the creation factories, restoration does not re-evaluate the
+   * profile's current DoNotContact status.
+   */
+  public static restore(input: RestoreContactInteractionInput): ContactInteraction {
+    if (!isPlainRecord(input)) {
+      throw new InvalidContactInteractionError('Contact interaction input must be an object.');
+    }
+
+    if (!isContactInteractionType(input.type)) {
+      throw new InvalidContactInteractionError('Contact interaction type is not supported.');
+    }
+
+    if (!Array.isArray(input.history) || input.history.length === 0) {
+      throw new InvalidContactInteractionError(
+        'Contact interaction history must contain at least one status change.',
+      );
+    }
+
+    const history = input.history.map((change, index) => normalizeStatusChange(change, index));
+    const first = history[0];
+    const last = history[history.length - 1];
+
+    if (first === undefined || last === undefined) {
+      throw new InvalidContactInteractionError(
+        'Contact interaction history must contain at least one status change.',
+      );
+    }
+
+    const start = normalizeStartInput({
+      id: input.id,
+      profileId: input.profileId,
+      initiatedBy: input.initiatedBy,
+      occurredAt: first.occurredAt,
+    });
+    const expectedInitialStatus =
+      input.type === ContactInteractionType.OutboundRequest
+        ? ContactInteractionStatus.RequestPending
+        : ContactInteractionStatus.ConnectionEstablished;
+
+    if (first.status !== expectedInitialStatus || first.recordedBy !== start.initiatedBy) {
+      throw new InvalidContactInteractionError(
+        'Contact interaction history does not match its type and initiating author.',
+      );
+    }
+
+    for (let index = 1; index < history.length; index += 1) {
+      const previous = history[index - 1];
+      const current = history[index];
+
+      if (previous === undefined || current === undefined) {
+        throw new InvalidContactInteractionError('Contact interaction history is invalid.');
+      }
+
+      if (Date.parse(current.occurredAt) < Date.parse(previous.occurredAt)) {
+        throw new InvalidContactInteractionTransitionError(
+          'Contact interaction history must be recorded in chronological order.',
+        );
+      }
+
+      const validTransition =
+        (previous.status === ContactInteractionStatus.RequestPending &&
+          input.type === ContactInteractionType.OutboundRequest &&
+          (current.status === ContactInteractionStatus.RequestCancelled ||
+            current.status === ContactInteractionStatus.ConnectionEstablished)) ||
+        (previous.status === ContactInteractionStatus.ConnectionEstablished &&
+          current.status === ContactInteractionStatus.ConversationStarted);
+
+      if (!validTransition) {
+        throw new InvalidContactInteractionTransitionError(
+          'Contact interaction history contains an invalid status transition.',
+        );
+      }
+    }
+
+    return new ContactInteraction(
+      start.id,
+      start.profileId,
+      input.type,
+      last.status,
+      start.initiatedBy,
+      first.occurredAt,
+      last.occurredAt,
+      history,
+    );
+  }
 
   public static startOutboundRequest(input: StartOutboundRequestInput): ContactInteraction {
     if (!(input.profile instanceof Profile)) {
@@ -218,4 +325,41 @@ function normalizeStartInput(input: NormalizedStartInput): NormalizedStartInput 
   }
 
   return { id, profileId, initiatedBy, occurredAt };
+}
+
+function normalizeStatusChange(value: unknown, index: number): ContactInteractionStatusChange {
+  if (
+    !isPlainRecord(value) ||
+    Reflect.ownKeys(value).length !== 3 ||
+    !Object.hasOwn(value, 'status') ||
+    !Object.hasOwn(value, 'occurredAt') ||
+    !Object.hasOwn(value, 'recordedBy') ||
+    !isContactInteractionStatus(value.status)
+  ) {
+    throw new InvalidContactInteractionError(
+      `Contact interaction history entry ${index} has an invalid structure.`,
+    );
+  }
+
+  const occurredAt =
+    typeof value.occurredAt === 'string' ? normalizeIsoTimestamp(value.occurredAt) : undefined;
+  const recordedBy =
+    typeof value.recordedBy === 'string' ? normalizeRequiredText(value.recordedBy, 100) : undefined;
+
+  if (occurredAt === undefined || recordedBy === undefined) {
+    throw new InvalidContactInteractionError(
+      `Contact interaction history entry ${index} has invalid timestamp or author.`,
+    );
+  }
+
+  return { status: value.status, occurredAt, recordedBy };
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return (
+    value !== null &&
+    typeof value === 'object' &&
+    !Array.isArray(value) &&
+    (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null)
+  );
 }

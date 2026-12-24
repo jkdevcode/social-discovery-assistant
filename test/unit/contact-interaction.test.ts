@@ -78,6 +78,24 @@ describe('ContactInteraction', () => {
     expect(interaction.startedAt).toBe('2026-06-01T12:00:00.000Z');
   });
 
+  it('is immutable at runtime, including the status history', () => {
+    const interaction = startPending();
+    const firstChange = interaction.history[0];
+
+    expect(Object.isFrozen(interaction)).toBe(true);
+    expect(Object.isFrozen(interaction.history)).toBe(true);
+    expect(firstChange).toBeDefined();
+    expect(Object.isFrozen(firstChange)).toBe(true);
+    expect(Reflect.set(interaction, 'status', ContactInteractionStatus.RequestCancelled)).toBe(
+      false,
+    );
+    expect(Reflect.set(firstChange!, 'status', ContactInteractionStatus.RequestCancelled)).toBe(
+      false,
+    );
+    expect(interaction.status).toBe(ContactInteractionStatus.RequestPending);
+    expect(interaction.history).toHaveLength(1);
+  });
+
   it('blocks new outbound proposals for DoNotContact', () => {
     expect(() =>
       startPending({ profile: createProfile('profile-01', ReviewStatus.DoNotContact) }),

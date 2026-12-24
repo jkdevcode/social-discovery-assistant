@@ -27,7 +27,7 @@ export function registerProfileEventStoreContract(
     it('appends an event and returns the projected profile status', () => {
       const event = createProfileEvent({
         idempotencyKey: 'contract-event-01',
-        type: 'review.decision-recorded',
+        type: 'profile.discovered',
         statusAfter: ProfileStatus.Accepted,
       });
 
