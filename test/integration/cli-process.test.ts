@@ -102,11 +102,11 @@ describe('CLI process integration', () => {
 
       const migrate = runCliProcess(directory, ['db:migrate']);
       expectExit(migrate, 0);
-      expect(migrate.stdout).toContain('Applied 2 migration(s).');
+      expect(migrate.stdout).toContain('Applied 3 migration(s).');
 
       const doctorAfterMigration = runCliProcess(directory, ['doctor']);
       expectExit(doctorAfterMigration, process.versions.node.startsWith('26.') ? 0 : 1);
-      expect(doctorAfterMigration.stdout).toContain('2/2 migration(s) applied and verified.');
+      expect(doctorAfterMigration.stdout).toContain('3/3 migration(s) applied and verified.');
 
       // The temporary directory is removed in the helper's finally block. On Windows this also
       // verifies that each child released its SQLite handles before exiting.

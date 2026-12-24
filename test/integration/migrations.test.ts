@@ -22,19 +22,23 @@ describe('SQLite migrations', () => {
     try {
       expect(context.migrations.getStatus()).toEqual({
         applied: 0,
-        pending: 2,
-        total: 2,
-        pendingNames: ['initial-schema', 'versioned-event-payloads-and-do-not-contact'],
+        pending: 3,
+        total: 3,
+        pendingNames: [
+          'initial-schema',
+          'versioned-event-payloads-and-do-not-contact',
+          'profile-review-contact-persistence',
+        ],
         unverified: 0,
         unverifiedNames: [],
       });
 
-      expect(context.migrations.migrateUp()).toBe(2);
+      expect(context.migrations.migrateUp()).toBe(3);
       expect(context.migrations.migrateUp()).toBe(0);
       expect(context.migrations.getStatus()).toEqual({
-        applied: 2,
+        applied: 3,
         pending: 0,
-        total: 2,
+        total: 3,
         pendingNames: [],
         unverified: 0,
         unverifiedNames: [],
@@ -83,7 +87,12 @@ describe('SQLite migrations', () => {
       `);
 
       const runner = new MigrationRunner(context.database);
-      expect(runner.migrateUp()).toBe(1);
+      expect(runner.migrateUp()).toBe(2);
+      expect(runner.getStatus()).toMatchObject({
+        applied: 3,
+        pending: 0,
+        total: 3,
+      });
 
       expect(
         context.database
@@ -141,17 +150,43 @@ describe('SQLite migrations', () => {
            WHERE name IN (
              'profile_identities_one_primary',
              'profile_events_by_profile_time',
+             'profile_events_by_event_identity',
+             'profile_aliases_by_legacy_raw_value',
+             'profile_aliases_by_typed_key',
+             'contact_interactions_by_profile',
              'profile_events_are_append_only_update',
-             'profile_events_are_append_only_delete'
+             'profile_events_are_append_only_delete',
+             'profile_events_require_identity_insert',
+             'profile_aliases_require_typed_insert',
+             'profile_aliases_type_pair_update',
+             'profile_aliases_prevent_legacy_raw_collision_insert',
+             'profile_aliases_prevent_legacy_raw_collision_update',
+             'review_decisions_are_append_only_update',
+             'review_decisions_are_append_only_delete',
+             'contact_interaction_history_is_append_only_update',
+             'contact_interaction_history_is_append_only_delete'
            )
            ORDER BY name`,
         )
         .all();
-      expect(schemaObjects).toEqual([
-        { type: 'trigger', name: 'profile_events_are_append_only_delete' },
-        { type: 'trigger', name: 'profile_events_are_append_only_update' },
-        { type: 'index', name: 'profile_events_by_profile_time' },
-        { type: 'index', name: 'profile_identities_one_primary' },
+      expect(schemaObjects.map(({ name }) => name)).toEqual([
+        'contact_interaction_history_is_append_only_delete',
+        'contact_interaction_history_is_append_only_update',
+        'contact_interactions_by_profile',
+        'profile_aliases_by_legacy_raw_value',
+        'profile_aliases_by_typed_key',
+        'profile_aliases_prevent_legacy_raw_collision_insert',
+        'profile_aliases_prevent_legacy_raw_collision_update',
+        'profile_aliases_require_typed_insert',
+        'profile_aliases_type_pair_update',
+        'profile_events_are_append_only_delete',
+        'profile_events_are_append_only_update',
+        'profile_events_by_event_identity',
+        'profile_events_by_profile_time',
+        'profile_events_require_identity_insert',
+        'profile_identities_one_primary',
+        'review_decisions_are_append_only_delete',
+        'review_decisions_are_append_only_update',
       ]);
 
       context.database
@@ -167,9 +202,10 @@ describe('SQLite migrations', () => {
         .prepare(
           `INSERT INTO profile_events
              (event_id, profile_id, idempotency_key, event_type, occurred_at, status_after,
-              event_schema_version, payload_json)
+              event_schema_version, payload_json, event_platform, event_identity_kind, event_identifier)
            VALUES ('dnc-event', 'legacy-profile', 'dnc-event-key', 'legacy.profile-event',
-                   '2026-01-03T00:00:00.000Z', 'do-not-contact', 1, '{}')`,
+                   '2026-01-03T00:00:00.000Z', 'do-not-contact', 1, '{}',
+                   'example-network', 'external-id', 'legacy-id')`,
         )
         .run();
       expect(() =>
@@ -177,9 +213,10 @@ describe('SQLite migrations', () => {
           .prepare(
             `INSERT INTO profile_events
                (event_id, profile_id, idempotency_key, event_type, occurred_at, status_after,
-                event_schema_version, payload_json)
+                event_schema_version, payload_json, event_platform, event_identity_kind, event_identifier)
              VALUES ('invalid-event', 'legacy-profile', 'invalid-event-key', 'legacy.profile-event',
-                     '2026-01-04T00:00:00.000Z', 'invalid', 1, '{}')`,
+                     '2026-01-04T00:00:00.000Z', 'invalid', 1, '{}',
+                     'example-network', 'external-id', 'legacy-id')`,
           )
           .run(),
       ).toThrow();
@@ -188,9 +225,10 @@ describe('SQLite migrations', () => {
           .prepare(
             `INSERT INTO profile_events
                (event_id, profile_id, idempotency_key, event_type, occurred_at, status_after,
-                event_schema_version, payload_json)
+                event_schema_version, payload_json, event_platform, event_identity_kind, event_identifier)
              VALUES ('invalid-version', 'legacy-profile', 'invalid-version-key',
-                     'legacy.profile-event', '2026-01-05T00:00:00.000Z', NULL, 2, '{}')`,
+                     'legacy.profile-event', '2026-01-05T00:00:00.000Z', NULL, 2, '{}',
+                     'example-network', 'external-id', 'legacy-id')`,
           )
           .run(),
       ).toThrow();
@@ -199,9 +237,10 @@ describe('SQLite migrations', () => {
           .prepare(
             `INSERT INTO profile_events
                (event_id, profile_id, idempotency_key, event_type, occurred_at, status_after,
-                event_schema_version, payload_json)
+                event_schema_version, payload_json, event_platform, event_identity_kind, event_identifier)
              VALUES ('missing-payload', 'legacy-profile', 'missing-payload-key',
-                     'legacy.profile-event', '2026-01-06T00:00:00.000Z', NULL, 1, NULL)`,
+                     'legacy.profile-event', '2026-01-06T00:00:00.000Z', NULL, 1, NULL,
+                     'example-network', 'external-id', 'legacy-id')`,
           )
           .run(),
       ).toThrow();

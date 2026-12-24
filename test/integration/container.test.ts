@@ -13,10 +13,16 @@ describe('application container', () => {
     );
 
     try {
-      expect(container.migrations.migrateUp()).toBe(2);
+      expect(container.migrations.migrateUp()).toBe(3);
+      expect(container.migrations.getStatus()).toMatchObject({
+        applied: 3,
+        pending: 0,
+        total: 3,
+      });
 
       const event = createProfileEvent({
         idempotencyKey: 'container-event-01',
+        occurredAt: '2026-06-01T12:00:00.000Z',
       });
       const result = container.profileEventStore.append(event);
       const report = container.doctor.execute();
