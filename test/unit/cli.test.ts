@@ -9,8 +9,14 @@ describe('CLI command parsing', () => {
     expect(parseCliCommand(['doctor'])).toEqual({ type: 'doctor' });
   });
 
-  it('returns an explicit unknown command for unsupported input', () => {
-    expect(parseCliCommand(['discover'])).toEqual({ type: 'unknown', input: 'discover' });
+  it('recognizes the MVP workflow commands and rejects unsupported input', () => {
+    expect(parseCliCommand(['register'])).toEqual({ type: 'register' });
+    expect(parseCliCommand(['discover'])).toEqual({ type: 'discover' });
+    expect(parseCliCommand(['profile'])).toEqual({ type: 'profile' });
+    expect(parseCliCommand(['not-a-command'])).toEqual({
+      type: 'unknown',
+      input: 'not-a-command',
+    });
   });
 
   it('formats the doctor status without performing CLI I/O', () => {
